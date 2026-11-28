@@ -574,6 +574,10 @@ func (s *Serve) open(ctx context.Context, id db.UUID, size int64, shards []int, 
 		log.Printf("upload %s: %v", id, r.err)
 		if ctx.Err() == nil { // not the store's fault when the upload itself is cancelled
 			s.inc(&s.refused, r.store)
+			var se *storeStatusError
+			if errors.As(r.err, &se) && se.code == http.StatusServiceUnavailable {
+				s.markBusy(r.store, time.Now().Add(busyCooldown))
+			}
 		}
 		if failed == nil {
 			alt, err := s.pick(1, size, skip, nil)
@@ -594,6 +598,13 @@ func (s *Serve) open(ctx context.Context, id db.UUID, size int64, shards []int, 
 	}
 	return puts, nil
 }
+
+type storeStatusError struct {
+	code int
+	msg  string
+}
+
+func (e *storeStatusError) Error() string { return e.msg }
 
 // start sends the PUT headers and returns once the store answers 100 Continue.
 func (s *Serve) start(ctx context.Context, st db.Store, id db.UUID, k int, size int64, repair bool) (*put, error) {
@@ -630,7 +641,7 @@ func (s *Serve) start(ctx context.Context, st db.Store, id db.UUID, k int, size 
 		if err == nil {
 			if resp.StatusCode != http.StatusCreated {
 				msg, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-				err = fmt.Errorf("store %s: %s %s", st.Addr, resp.Status, bytes.TrimSpace(msg))
+				err = &storeStatusError{resp.StatusCode, fmt.Sprintf("store %s: %s %s", st.Addr, resp.Status, bytes.TrimSpace(msg))}
 			}
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()

@@ -119,11 +119,70 @@ func TestScrubFlags(t *testing.T) {
 func TestNoRepairFlag(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	o := serveFlags(fs)
-	if err := fs.Parse(nil); err != nil || o.noRepair {
-		t.Fatalf("default -noRepair = %v, %v: want false", o.noRepair, err)
+	if err := fs.Parse(nil); err != nil || o.noRepair || o.repairRate != 0 {
+		t.Fatalf("default serve repair flags = (%v, %v), %v", o.noRepair, o.repairRate, err)
 	}
-	if err := fs.Parse([]string{"-noRepair"}); err != nil || !o.noRepair {
-		t.Fatalf("-noRepair = %v, %v: want true", o.noRepair, err)
+	if err := fs.Parse([]string{"-noRepair", "-repairRate=10M"}); err != nil || !o.noRepair || int64(o.repairRate) != 10<<20 {
+		t.Fatalf("custom serve repair flags = (%v, %v), %v", o.noRepair, o.repairRate, err)
+	}
+}
+
+func TestByteSizeFlag(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int64
+		str  string
+	}{
+		{"0", 0, "0"},
+		{"4096", 4096, "4KiB"},
+		{"64K", 64 << 10, "64KiB"},
+		{"64KiB", 64 << 10, "64KiB"},
+		{"4M", 4 << 20, "4MiB"},
+		{"4MB", 4 << 20, "4MiB"},
+		{"4MiB", 4 << 20, "4MiB"},
+		{"2G", 2 << 30, "2GiB"},
+		{"2GiB", 2 << 30, "2GiB"},
+		{"12345", 12345, "12345"},
+	} {
+		var b byteSize
+		if err := b.Set(tc.in); err != nil {
+			t.Errorf("Set(%q): %v", tc.in, err)
+			continue
+		}
+		if int64(b) != tc.want || b.String() != tc.str {
+			t.Errorf("Set(%q) = %d (%q), want %d (%q)", tc.in, b, b.String(), tc.want, tc.str)
+		}
+	}
+	for _, bad := range []string{"", "-1", "-4M", "4T", "abc", "999999999999999G"} {
+		var b byteSize
+		if err := b.Set(bad); err == nil {
+			t.Errorf("Set(%q): want error, got %d", bad, b)
+		}
+	}
+}
+
+func TestStoreIOFlags(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	o := storeFlags(fs)
+	if err := fs.Parse(nil); err != nil ||
+		o.maxWrites != store.DefaultMaxWrites ||
+		o.maxReads != store.DefaultMaxReads ||
+		int64(o.writeBuf) != store.DefaultWriteBuf ||
+		int64(o.maxWriteMem) != store.DefaultMaxWriteMem ||
+		int64(o.maxDirty) != store.DefaultMaxDirty ||
+		o.maxWriteRate != 0 || o.maxReadRate != 0 {
+		t.Fatalf("default store I/O flags = %+v, err=%v", *o, err)
+	}
+	if err := fs.Parse([]string{
+		"-maxWrites=2", "-maxReads=8", "-writeBuf=2M", "-maxWriteMem=128M",
+		"-maxDirty=32M", "-maxWriteRate=20M", "-maxReadRate=30M",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if o.maxWrites != 2 || o.maxReads != 8 || int64(o.writeBuf) != 2<<20 ||
+		int64(o.maxWriteMem) != 128<<20 || int64(o.maxDirty) != 32<<20 ||
+		int64(o.maxWriteRate) != 20<<20 || int64(o.maxReadRate) != 30<<20 {
+		t.Fatalf("custom store I/O flags = %+v", *o)
 	}
 }
 
@@ -396,6 +455,15 @@ func TestCLIValidationBeforeSupervise(t *testing.T) {
 		{"store", "-scrubPass", "0"},
 		{"store", "-scrubPass", "-1s"},
 		{"store", "-scrubGap", "-1s"},
+		{"store", "-maxWrites", "0"},
+		{"store", "-maxReads", "0"},
+		{"store", "-writeBuf", "1024"},
+		{"store", "-writeBuf", "70000", "-maxWriteMem", "68000"},
+		{"store", "-maxWriteMem", "1M"},
+		{"store", "-maxDirty", "1M"},
+		{"store", "-maxWriteRate", "-1"},
+		{"store", "-maxReadRate", "-1"},
+		{"serve", "-repairRate", "-1"},
 		{"store", "-metricsAuth", "nocolon"},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

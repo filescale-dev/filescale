@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -758,6 +759,7 @@ func newStore(t *testing.T, minFree int64) (*Store, *httptest.Server, *db.Mem) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(s.Close)
 	srv := newServer(t, s)
 	t.Cleanup(srv.Close)
 	return s, srv, m
@@ -851,4 +853,398 @@ func newServer(t *testing.T, h http.Handler) *httptest.Server {
 	s.Listener = ln
 	s.Start()
 	return s
+}
+
+func TestConfigValidation(t *testing.T) {
+	m := db.NewMem()
+	base := func() Config {
+		return Config{Dirs: []string{t.TempDir()}, MinFree: 5, Token: token, DB: m, Client: shard.NewClient(token)}
+	}
+	for _, tc := range []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"negMaxWrites", func(c *Config) { c.MaxWrites = -1 }},
+		{"negMaxReads", func(c *Config) { c.MaxReads = -1 }},
+		{"negWriteBuf", func(c *Config) { c.WriteBuf = -1 }},
+		{"smallWriteBuf", func(c *Config) { c.WriteBuf = 32 << 10 }},
+		{"negMaxWriteMem", func(c *Config) { c.MaxWriteMem = -1 }},
+		{"memBelowBuf", func(c *Config) { c.WriteBuf = 256 << 10; c.MaxWriteMem = 128 << 10 }},
+		{"negMaxDirty", func(c *Config) { c.MaxDirty = -1 }},
+		{"dirtyBelowBuf", func(c *Config) { c.WriteBuf = 256 << 10; c.MaxDirty = 128 << 10 }},
+		{"negWriteRate", func(c *Config) { c.MaxWriteRate = -1 }},
+		{"negReadRate", func(c *Config) { c.MaxReadRate = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mod(&cfg)
+			if _, err := New(cfg); err == nil {
+				t.Errorf("%s: want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestWriteShardAlignmentAndSizes(t *testing.T) {
+	oldIdle := wbIdle
+	wbIdle = 30 * time.Millisecond
+	t.Cleanup(func() { wbIdle = oldIdle })
+
+	for _, tc := range []struct {
+		name     string
+		maxDirty int64
+	}{
+		{"pipelined", 256 << 10},
+		{"unpipelined", 128 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := db.NewMem()
+			s, err := New(Config{
+				Dirs:        []string{t.TempDir()},
+				MinFree:     5,
+				Token:       token,
+				DB:          m,
+				Client:      shard.NewClient(token),
+				WriteBuf:    128 << 10,
+				MaxWriteMem: 512 << 10,
+				MaxDirty:    tc.maxDirty,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Close)
+			srv := newServer(t, s)
+			t.Cleanup(srv.Close)
+
+			d := s.list[0]
+			for _, rawLen := range []int{0, 10 << 10, 128<<10 - 16, 128 << 10, 256 << 10, 400 << 10} {
+				fid := newID(t)
+				stream := blocks(random(rawLen))
+				u := shardURL(srv, d.id, fid, 0)
+				if code, b := do(t, "PUT", u, stream); code != http.StatusCreated {
+					t.Fatalf("size %d PUT: %d %s", rawLen, code, b)
+				}
+				onDisk, err := os.ReadFile(d.path(fid, 0))
+				if err != nil || !bytes.Equal(onDisk, append([]byte(shard.Magic), stream...)) {
+					t.Fatalf("size %d onDisk mismatch: err=%v len=%d want=%d", rawLen, err, len(onDisk), len(shard.Magic)+len(stream))
+				}
+				if code, got := do(t, "GET", u, nil); code != http.StatusOK || !bytes.Equal(got, stream) {
+					t.Fatalf("size %d GET: %d len=%d want=%d", rawLen, code, len(got), len(stream))
+				}
+			}
+			// small PUT triggers wb idle timer, verify auto-drain to 0
+			smallID := newID(t)
+			if code, b := do(t, "PUT", shardURL(srv, d.id, smallID, 0), blocks(random(4096))); code != http.StatusCreated {
+				t.Fatalf("small PUT: %d %s", code, b)
+			}
+			waitFor(t, "writeback idle drain", func() bool {
+				return metric(s.Metrics, "filescale_disk_dirty_files"+diskLabels(d)) == 0 &&
+					metric(s.Metrics, "filescale_disk_dirty_bytes"+diskLabels(d)) == 0
+			})
+		})
+	}
+}
+
+func TestWriteBufAdmissionBusy(t *testing.T) {
+	oldWait := busyWait
+	busyWait = 150 * time.Millisecond
+	t.Cleanup(func() { busyWait = oldWait })
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          m,
+		Client:      shard.NewClient(token),
+		WriteBuf:    128 << 10,
+		MaxWriteMem: 128 << 10,
+		MaxDirty:    128 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	stream := blocks(random(120 << 10))
+	pr, pw := io.Pipe()
+	done := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest("PUT", shardURL(srv, d.id, newID(t), 0), pr)
+		req.ContentLength = int64(len(stream))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Expect", "100-continue")
+		resp, err := (&http.Client{}).Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	// writing the first byte blocks until 100 Continue arrived and bufBudget is held
+	if _, err := pw.Write(stream[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := metric(s.Metrics, "filescale_disk_write_buf_bytes"+diskLabels(d)); got <= 0 {
+		t.Errorf("write_buf_bytes while PUT in flight = %v, want > 0", got)
+	}
+
+	if code := expectPut(t, shardURL(srv, d.id, newID(t), 0), int64(len(stream)), "Authorization", "Bearer "+token); code != http.StatusServiceUnavailable {
+		t.Errorf("second PUT while budget full: %d, want 503", code)
+	}
+	if got := metric(s.Metrics, "filescale_disk_busy_total"+diskLabels(d)); got != 1 {
+		t.Errorf("disk_busy_total = %v, want 1", got)
+	}
+
+	if _, err := pw.Write(stream[1:]); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	if code := <-done; code != http.StatusCreated {
+		t.Fatalf("first PUT: %d, want 201", code)
+	}
+	if got := metric(s.Metrics, "filescale_disk_write_buf_bytes"+diskLabels(d)); got != 0 {
+		t.Errorf("write_buf_bytes after PUT = %v, want 0", got)
+	}
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), stream); code != http.StatusCreated {
+		t.Fatalf("PUT after release: %d %s", code, b)
+	}
+}
+
+func TestBufBudgetFIFO(t *testing.T) {
+	b := newBufBudget(100)
+	ctx := context.Background()
+	if !b.acquire(ctx, 60, time.Second) {
+		t.Fatal("initial acquire failed")
+	}
+	// 80-byte waiter queues at head; 30-byte waiter must wait behind it (FIFO)
+	gotLarge := make(chan bool, 1)
+	go func() { gotLarge <- b.acquire(ctx, 80, 2*time.Second) }()
+	waitFor(t, "large waiter queued", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.waiters) == 1
+	})
+	if b.acquire(ctx, 30, 30*time.Millisecond) {
+		t.Fatal("small waiter jumped ahead of queued large waiter")
+	}
+	b.release(60)
+	if !<-gotLarge {
+		t.Fatal("large waiter was not granted after release")
+	}
+	b.release(80)
+	if b.inUse() != 0 {
+		t.Errorf("inUse = %d, want 0", b.inUse())
+	}
+
+	// when a large head waiter times out, a smaller waiter behind it wakes immediately
+	if !b.acquire(ctx, 60, time.Second) {
+		t.Fatal("re-acquire failed")
+	}
+	largeDone := make(chan bool, 1)
+	smallDone := make(chan bool, 1)
+	go func() { largeDone <- b.acquire(ctx, 80, 50*time.Millisecond) }()
+	waitFor(t, "head waiter queued", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.waiters) == 1
+	})
+	go func() { smallDone <- b.acquire(ctx, 40, time.Second) }()
+	if <-largeDone {
+		t.Fatal("large waiter should have timed out")
+	}
+	if !<-smallDone {
+		t.Fatal("small waiter behind timed-out head was not woken")
+	}
+	b.release(40)
+	b.release(60)
+	if b.inUse() != 0 {
+		t.Errorf("final inUse = %d, want 0", b.inUse())
+	}
+}
+
+func TestWritebackConcurrentStress(t *testing.T) {
+	oldIdle := wbIdle
+	wbIdle = time.Millisecond
+	t.Cleanup(func() { wbIdle = oldIdle })
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          m,
+		Client:      shard.NewClient(token),
+		MaxWrites:   1,
+		WriteBuf:    64 << 10,
+		MaxWriteMem: 2 << 20,
+		MaxDirty:    256 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	small := blocks(random(16 << 10))
+	large := blocks(random(200 << 10))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var drainWG sync.WaitGroup
+	drainWG.Add(1)
+	go func() {
+		defer drainWG.Done()
+		for ctx.Err() == nil {
+			d.wb.drain()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := &http.Client{Transport: &http.Transport{}}
+			defer c.CloseIdleConnections()
+			for i := range 10 {
+				body := small
+				if (g+i)%3 == 0 {
+					body = large
+				}
+				u := shardURL(srv, d.id, newID(t), 0)
+				req, err := http.NewRequest("PUT", u, bytes.NewReader(body))
+				if err != nil {
+					t.Errorf("req: %v", err)
+					return
+				}
+				req.Header.Set("Authorization", "Bearer "+token)
+				resp, err := c.Do(req)
+				if err != nil {
+					t.Errorf("PUT: %v", err)
+					return
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusCreated {
+					t.Errorf("PUT status = %d, want 201", resp.StatusCode)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	cancel()
+	drainWG.Wait()
+	s.Close()
+	if got := metric(s.Metrics, "filescale_disk_dirty_files"+diskLabels(d)); got != 0 {
+		t.Errorf("dirty_files after Close = %v, want 0", got)
+	}
+	if got := metric(s.Metrics, "filescale_disk_dirty_bytes"+diskLabels(d)); got != 0 {
+		t.Errorf("dirty_bytes after Close = %v, want 0", got)
+	}
+}
+
+func TestProbeInPlace(t *testing.T) {
+	s, _, _ := newStore(t, 5)
+	d := s.list[0]
+	probePath := filepath.Join(d.dir, "probe")
+	// simulate upgrading from a legacy short probe file
+	if err := os.WriteFile(probePath, []byte("old-short-probe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	s.Heartbeat(ctx, "10.0.0.1:8081")
+	st1, err := os.Stat(probePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.Size() != probeSize {
+		t.Fatalf("probe size after upgrade = %d, want %d", st1.Size(), probeSize)
+	}
+	s.Heartbeat(ctx, "10.0.0.1:8081")
+	st2, err := os.Stat(probePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Size() != probeSize || !os.SameFile(st1, st2) {
+		t.Errorf("second probe replaced or resized file: size=%d same=%v", st2.Size(), os.SameFile(st1, st2))
+	}
+}
+
+func TestCleanupEmptyDirPacing(t *testing.T) {
+	s, _, _ := newStore(t, 5)
+	d := s.list[0]
+	for _, sub := range []string{"00/00", "ff/ff"} {
+		if err := os.MkdirAll(filepath.Join(d.dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass := 200 * time.Millisecond
+	start := time.Now()
+	if err := s.cleanDisk(context.Background(), d, pass); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < pass*9/10 {
+		t.Errorf("empty-dir cleanDisk took %v, want >= ~%v", took, pass)
+	}
+}
+
+func TestGetRangeAndLargeShard(t *testing.T) {
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          m,
+		Client:      shard.NewClient(token),
+		WriteBuf:    128 << 10,
+		MaxWriteMem: 512 << 10,
+		MaxDirty:    256 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	fid := newID(t)
+	stream := blocks(random(400 << 10))
+	u := shardURL(srv, s.IDs()[0], fid, 0)
+	if code, b := do(t, "PUT", u, stream); code != http.StatusCreated {
+		t.Fatalf("PUT: %d %s", code, b)
+	}
+	if code, b := do(t, "HEAD", u, nil); code != http.StatusOK || len(b) != 0 {
+		t.Errorf("HEAD: %d len=%d", code, len(b))
+	}
+	n := len(stream)
+	for _, tc := range []struct {
+		hdr        string
+		code       int
+		start, end int
+	}{
+		{"", http.StatusOK, 0, n},
+		{"bytes=0-99", http.StatusPartialContent, 0, 100},
+		{"bytes=65540-131079", http.StatusPartialContent, 65540, 131080},
+		{"bytes=200000-", http.StatusPartialContent, 200000, n},
+		{"bytes=-50", http.StatusPartialContent, n - 50, n},
+	} {
+		var hdr []string
+		if tc.hdr != "" {
+			hdr = []string{"Range", tc.hdr}
+		}
+		code, got := do(t, "GET", u, nil, hdr...)
+		if code != tc.code || !bytes.Equal(got, stream[tc.start:tc.end]) {
+			t.Errorf("Range %q: %d len=%d, want %d len=%d", tc.hdr, code, len(got), tc.code, tc.end-tc.start)
+		}
+	}
+	if code, _ := do(t, "GET", u, nil, "Range", "bytes=99999999-"); code != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("out-of-range GET: %d, want 416", code)
+	}
 }

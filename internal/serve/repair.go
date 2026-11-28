@@ -184,6 +184,10 @@ func (s *Serve) repairFile(ctx context.Context, rows []db.Shard) error {
 		if err := writeAll(ctx, puts, blocks); err != nil {
 			return err
 		}
+		if err := s.repairLimit.Wait(ctx, int64(len(idx))*int64(l.BlockLen(st))); err != nil {
+			cancelPuts(puts)
+			return err
+		}
 	}
 	if err := finish(puts); err != nil {
 		return err

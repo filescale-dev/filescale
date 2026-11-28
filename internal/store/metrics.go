@@ -30,6 +30,14 @@ func (s *Store) Metrics(m *metrics.Writer) {
 		func(d *disk) float64 { return one(d.failed.Load()) })
 	each(m.Gauge, "filescale_disk_inflight_bytes", "Bytes of shard PUTs in progress.",
 		func(d *disk) float64 { return float64(d.inflight.Load()) })
+	each(m.Gauge, "filescale_disk_write_buf_bytes", "PUT write buffer bytes currently reserved.",
+		func(d *disk) float64 { return float64(d.bufs.inUse()) })
+	each(m.Gauge, "filescale_disk_dirty_bytes", "Bytes in kernel writeback tracked by the dirty window.",
+		func(d *disk) float64 { return float64(d.wb.dirtyBytes.Load()) })
+	each(m.Gauge, "filescale_disk_dirty_files", "Shard files in kernel writeback tracked by the dirty window.",
+		func(d *disk) float64 { return float64(d.wb.dirtyFiles.Load()) })
+	each(m.Counter, "filescale_disk_busy_total", "Shard PUTs rejected with 503 because the write buffer budget was full.",
+		func(d *disk) float64 { return float64(d.busy.Load()) })
 	each(m.Counter, "filescale_scrub_rebuilt_blocks_total", "Bad or missing blocks scrub rebuilt from the other shards.",
 		func(d *disk) float64 { return float64(d.blocks.Load()) })
 	each(m.Counter, "filescale_scrub_missing_shards_total", "Shard files scrub found missing, rebuilt whole.",

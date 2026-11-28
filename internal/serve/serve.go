@@ -9,6 +9,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,8 @@ import (
 
 const clientStall = 60 * time.Second
 
+var busyCooldown = 5 * time.Second
+
 type Config struct {
 	DB            db.DB
 	Client        *shard.Client
@@ -29,6 +32,7 @@ type Config struct {
 	ParityShards  int
 	SmallFileSize int64
 	SlowRead      time.Duration
+	RepairRate    int64 // optional per-serve repair cap in bytes/s; 0 = unlimited
 	Token         string
 	TokenFor      string // "", "upload" or "download"
 	Only          string // "", "upload" or "download"
@@ -50,15 +54,47 @@ type storeView struct {
 type Serve struct {
 	Config
 	counters
-	stores   atomic.Pointer[storeView]
-	reloaded atomic.Int64 // unix nanos of the last good Reload
-	rebuilt  atomic.Int64 // download stripes rebuilt from parity
+	stores      atomic.Pointer[storeView]
+	reloaded    atomic.Int64 // unix nanos of the last good Reload
+	rebuilt     atomic.Int64 // download stripes rebuilt from parity
+	busyMu      sync.Mutex
+	busyUntil   map[db.UUID]time.Time
+	repairLimit *shard.RateLimiter
 }
 
 func New(cfg Config) *Serve {
-	s := &Serve{Config: cfg}
+	s := &Serve{Config: cfg, repairLimit: shard.NewRateLimiter(cfg.RepairRate)}
 	s.stores.Store(&storeView{})
 	return s
+}
+
+func (s *Serve) markBusy(id db.UUID, until time.Time) {
+	s.busyMu.Lock()
+	if s.busyUntil == nil {
+		s.busyUntil = map[db.UUID]time.Time{}
+	}
+	if until.After(s.busyUntil[id]) {
+		s.busyUntil[id] = until
+	}
+	s.busyMu.Unlock()
+}
+
+func (s *Serve) busySnapshot(now time.Time) map[db.UUID]time.Time {
+	s.busyMu.Lock()
+	defer s.busyMu.Unlock()
+	if len(s.busyUntil) == 0 {
+		return nil
+	}
+	var out map[db.UUID]time.Time
+	for id, until := range s.busyUntil {
+		if now.Before(until) {
+			if out == nil {
+				out = map[db.UUID]time.Time{}
+			}
+			out[id] = until
+		}
+	}
+	return out
 }
 
 // Reload refreshes the stores table, Run does it every 30s.
@@ -73,6 +109,14 @@ func (s *Serve) Reload(ctx context.Context) error {
 	}
 	s.stores.Store(&storeView{list: stores, byID: byID})
 	s.reloaded.Store(time.Now().UnixNano())
+	now := time.Now()
+	s.busyMu.Lock()
+	for id, until := range s.busyUntil {
+		if !now.Before(until) {
+			delete(s.busyUntil, id)
+		}
+	}
+	s.busyMu.Unlock()
 	return nil
 }
 
@@ -256,42 +300,73 @@ func (s *Serve) pick(n int, size int64, skip map[string]bool, prefer []db.UUID) 
 	if len(roomy) < n {
 		return nil, &statusError{http.StatusInsufficientStorage, fmt.Sprintf("need %d servers with %d bytes free, %d have it", n, size, len(roomy))}
 	}
-	// weights capped at twice the average, or an empty new server is in nearly every upload
-	var sum float64
+	busy := s.busySnapshot(time.Now())
+	var fresh, cooled []db.Store
+	freshHosts := map[string]bool{}
 	for _, st := range room {
-		sum += float64(st.Free)
+		if _, isBusy := busy[st.ID]; isBusy {
+			cooled = append(cooled, st)
+		} else {
+			fresh = append(fresh, st)
+			freshHosts[st.Addr] = true
+		}
 	}
-	limit := 2 * sum / float64(len(room))
 	var picked []db.Store
 	used := map[string]bool{}
-	for _, id := range prefer {
-		for _, st := range room {
-			if st.ID == id && !used[st.Addr] && len(picked) < n {
-				picked = append(picked, st)
-				used[st.Addr] = true
+	pickWeighted := func(pool []db.Store, want int) {
+		if len(pool) == 0 || len(picked) >= want {
+			return
+		}
+		var sum float64
+		for _, st := range pool {
+			sum += float64(st.Free)
+		}
+		limit := 2 * sum / float64(len(pool))
+		for _, id := range prefer {
+			for _, st := range pool {
+				if st.ID == id && !used[st.Addr] && len(picked) < want {
+					picked = append(picked, st)
+					used[st.Addr] = true
+				}
+			}
+		}
+		weight := func(st db.Store) float64 { return max(1, min(float64(st.Free), limit)) }
+		for len(picked) < want {
+			var total float64
+			for _, st := range pool {
+				if !used[st.Addr] {
+					total += weight(st)
+				}
+			}
+			if total == 0 {
+				return
+			}
+			x := rand.Float64() * total
+			for _, st := range pool {
+				if used[st.Addr] {
+					continue
+				}
+				w := weight(st)
+				if x < w {
+					picked = append(picked, st)
+					used[st.Addr] = true
+					break
+				}
+				x -= w
 			}
 		}
 	}
-	weight := func(st db.Store) float64 { return max(1, min(float64(st.Free), limit)) }
-	for len(picked) < n {
-		var total float64
-		for _, st := range room {
-			if !used[st.Addr] {
-				total += weight(st)
-			}
-		}
-		x := rand.Float64() * total
-		for _, st := range room {
-			if used[st.Addr] {
-				continue
-			}
-			w := weight(st)
-			if x < w {
-				picked = append(picked, st)
-				used[st.Addr] = true
-				break
-			}
-			x -= w
+	if len(freshHosts) >= n {
+		pickWeighted(fresh, n)
+		return picked, nil
+	}
+	pickWeighted(fresh, min(n, len(freshHosts)))
+	// fall back to cooled stores (soonest-expiring first) so zero-spare clusters still work
+	slices.SortFunc(cooled, func(a, b db.Store) int { return busy[a.ID].Compare(busy[b.ID]) })
+	for _, st := range cooled {
+		if !used[st.Addr] && len(picked) < n {
+			picked = append(picked, st)
+			used[st.Addr] = true
 		}
 	}
 	return picked, nil

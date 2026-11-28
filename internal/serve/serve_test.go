@@ -1862,6 +1862,84 @@ func (l *fileLog) File(ctx context.Context, name string) (*db.File, error) {
 	return l.DB.File(ctx, name)
 }
 
+func TestBusyStoreCooldown(t *testing.T) {
+	t.Run("skips_cooled_store_when_spares_exist", func(t *testing.T) {
+		e := newEnv(t, 13)
+		busy := e.nodes[0]
+		busy.busyOnce.Store(true)
+		for i := range 20 {
+			e.mustPut(fmt.Sprintf("trigger-%d", i), random(100<<10))
+			if busy.putN.Load() > 0 {
+				break
+			}
+		}
+		if busy.putN.Load() == 0 {
+			t.Fatal("busy store was never selected to trigger 503")
+		}
+		hits := busy.putN.Load()
+		for i := range 5 {
+			name := fmt.Sprintf("after-%d", i)
+			e.mustPut(name, random(100<<10))
+			if slices.Contains(e.file(name).Stores, busy.id) {
+				t.Fatalf("upload %s picked store during busy cooldown", name)
+			}
+		}
+		if busy.putN.Load() != hits {
+			t.Errorf("cooled store received %d extra PUTs", busy.putN.Load()-hits)
+		}
+		e.sv.busyMu.Lock()
+		e.sv.busyUntil[busy.id] = time.Now().Add(-time.Second)
+		e.sv.busyMu.Unlock()
+		e.reload()
+		picked, err := e.sv.pick(12, 1, nil, []db.UUID{busy.id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(picked, func(st db.Store) bool { return st.ID == busy.id }) {
+			t.Error("store was not picked after cooldown expired")
+		}
+	})
+
+	t.Run("falls_back_when_no_spares", func(t *testing.T) {
+		e := newEnv(t, 12)
+		busy := e.nodes[0]
+		e.sv.markBusy(busy.id, time.Now().Add(time.Minute))
+		e.mustPut("zero-spare", random(100<<10))
+		if !slices.Contains(e.file("zero-spare").Stores, busy.id) {
+			t.Error("zero-spare cluster failed to fall back to cooled store")
+		}
+	})
+}
+
+func TestRepairRate(t *testing.T) {
+	e := newEnv(t, 13, func(c *Config) { c.RepairRate = 512 << 10 })
+	ctx := context.Background()
+	data := random(2 << 20) // 256 KiB per shard = 4 stripes of 64 KiB
+	e.mustPut("paced", data)
+	f := e.file("paced")
+	lost := e.node(f.Stores[0])
+	e.kill(lost)
+	e.db.Heartbeat(ctx, db.Store{ID: lost.id, Addr: lost.addr, LastSeen: time.Now().Add(-25 * time.Hour)})
+	start := time.Now()
+	if err := e.sv.Repair(ctx, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 300*time.Millisecond {
+		t.Errorf("paced repair took %v, want >= 300ms", took)
+	}
+	f2 := e.file("paced")
+	if f2.Stores[0] == lost.id {
+		t.Fatal("shard was not repaired")
+	}
+	for k := 1; k <= 4; k++ {
+		e.kill(e.node(f2.Stores[k]))
+	}
+	e.reload()
+	if resp, got := e.do("GET", "paced", nil); resp.StatusCode != http.StatusOK || !bytes.Equal(got, data) {
+		t.Errorf("GET through repaired shard: %s", resp.Status)
+	}
+}
+
 func newUUID(t *testing.T) db.UUID {
 	id, err := db.NewID()
 	if err != nil {
@@ -1899,8 +1977,10 @@ type node struct {
 	putN     atomic.Int64 // PUTs seen, for failFrom
 	mute     atomic.Bool  // PUTs never answer 100 Continue
 	stallPut atomic.Bool  // PUTs read 1 KiB, then nothing for longer than the stall timer
-	noCommit atomic.Bool  // PUTs read everything and never answer, even a 201
-	unread   atomic.Bool  // PUTs answer 201 without reading the shard
+	noCommit atomic.Bool // PUTs read everything and never answer, even a 201
+	unread   atomic.Bool // PUTs answer 201 without reading the shard
+	busyOnce atomic.Bool // next PUT answers 503 before 100 Continue
+	onGet    func(path string)
 }
 
 // meter counts what a store sends and can stall or pace it.
@@ -1948,8 +2028,12 @@ func (e *env) addStore(minFree int64) *node {
 		e.t.Fatal(err)
 	}
 	n.st, n.id = st, st.IDs()[0]
+	e.t.Cleanup(st.Close)
 	n.srv = newServer(e.t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
+			if n.onGet != nil {
+				n.onGet(r.URL.Path)
+			}
 			if n.slow.Load() {
 				<-r.Context().Done()
 				return
@@ -1958,6 +2042,10 @@ func (e *env) addStore(minFree int64) *node {
 		}
 		if r.Method == http.MethodPut {
 			n.putN.Add(1)
+			if n.busyOnce.CompareAndSwap(true, false) {
+				http.Error(w, "disk busy", http.StatusServiceUnavailable)
+				return
+			}
 			if n.mute.Load() { // with the body unread the server never sees the serve hang up
 				time.Sleep(5 * time.Second)
 				return

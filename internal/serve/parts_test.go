@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -522,5 +523,54 @@ func TestSlowStoreAcrossParts(t *testing.T) {
 	}
 	if took > 600*time.Millisecond { // one -slowRead, not one per part
 		t.Errorf("%d parts took %v, the slow store was waited on in more than one", f.NumParts(), took)
+	}
+}
+
+func TestDownloadNoByteZeroLookahead(t *testing.T) {
+	smallParts(t)
+	e := newEnv(t, 12)
+	data := random(3 << 20) // three 1 MiB parts
+	e.mustPut("multi", data)
+	f := e.file("multi")
+	part1ID := f.Part(1).ID.String()
+
+	var part1Gets atomic.Int64
+	for _, n := range e.nodes {
+		n.onGet = func(path string) {
+			if strings.Contains(path, part1ID) {
+				part1Gets.Add(1)
+			}
+		}
+	}
+
+	d := &download{
+		s:     e.sv,
+		ctx:   context.Background(),
+		f:     f,
+		addrs: e.sv.addrs(f),
+		rc:    http.NewResponseController(httptest.NewRecorder()),
+		end:   f.Size,
+		slow:  map[db.UUID]bool{},
+	}
+	defer d.close()
+
+	// reading under half of part 0 must not pre-open part 1
+	head := make([]byte, 256<<10)
+	if _, err := io.ReadFull(d, head); err != nil {
+		t.Fatal(err)
+	}
+	if d.next != nil || part1Gets.Load() != 0 {
+		t.Errorf("part 1 pre-opened early: next=%v gets=%d", d.next != nil, part1Gets.Load())
+	}
+	rest, err := io.ReadAll(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := append(head, rest...)
+	if !bytes.Equal(got, data) {
+		t.Errorf("body mismatch: got %d bytes, want %d", len(got), len(data))
+	}
+	if part1Gets.Load() == 0 {
+		t.Error("part 1 was never fetched")
 	}
 }

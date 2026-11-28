@@ -23,16 +23,36 @@ import (
 	"filescale/internal/shard"
 )
 
-var blockPool = sync.Pool{New: func() any { return make([]byte, erasure.BlockSize+4) }}
+const (
+	DefaultMaxWrites   = 1
+	DefaultMaxReads    = 4
+	DefaultWriteBuf    = 4 << 20
+	DefaultMaxWriteMem = 64 << 20
+	DefaultMaxDirty    = 16 << 20
+)
+
+const (
+	readBufSize = 256 << 10
+	probeSize   = 4096
+)
+
+var busyWait = time.Second
 
 type Config struct {
-	Dirs      []string
-	MinFree   int64 // percent of each disk kept for repairs
-	Token     string
-	DB        db.DB
-	Client    *shard.Client // fetches other shards when scrub finds a bad block
-	ScrubPass time.Duration // paced scrub pass length; 0 = DefaultScrubPass
-	ScrubGap  time.Duration // pause between scrub passes
+	Dirs         []string
+	MinFree      int64 // percent of each disk kept for repairs
+	Token        string
+	DB           db.DB
+	Client       *shard.Client // fetches other shards when scrub finds a bad block
+	ScrubPass    time.Duration // paced scrub pass length; 0 = DefaultScrubPass
+	ScrubGap     time.Duration // pause between scrub passes
+	MaxWrites    int           // concurrent disk writers per dir; 0 = DefaultMaxWrites
+	MaxReads     int           // concurrent disk read syscalls per dir; 0 = DefaultMaxReads
+	WriteBuf     int64         // per-PUT write buffer bytes; 0 = DefaultWriteBuf
+	MaxWriteMem  int64         // max PUT write buffer RAM per dir; 0 = DefaultMaxWriteMem
+	MaxDirty     int64         // max dirty writeback bytes per dir; 0 = DefaultMaxDirty
+	MaxWriteRate int64         // per-dir disk write cap in bytes/s; 0 = unlimited
+	MaxReadRate  int64         // per-dir disk read cap in bytes/s; 0 = unlimited
 }
 
 type Store struct {
@@ -40,15 +60,24 @@ type Store struct {
 	disks          map[db.UUID]*disk
 	list           []*disk
 	mux            *http.ServeMux
+	writePool      sync.Pool
+	readPool       sync.Pool
 	requests       metrics.Requests
 	received, sent atomic.Int64 // body bytes
 }
 
 type disk struct {
-	id       db.UUID
-	dir      string
-	inflight atomic.Int64 // bytes of PUTs in progress
-	failed   atomic.Bool  // failed its last probe
+	id         db.UUID
+	dir        string
+	inflight   atomic.Int64 // bytes of PUTs in progress
+	failed     atomic.Bool  // failed its last probe
+	busy       atomic.Int64 // PUTs rejected with 503 when write buffer budget was full
+	writeSem   chan struct{}
+	readSem    chan struct{}
+	bufs       *bufBudget
+	wb         *writeback
+	writeLimit *shard.RateLimiter
+	readLimit  *shard.RateLimiter
 	// scrub and cleanup, for Metrics
 	blocks, missing, orphans, removed atomic.Int64
 	scrubbed, cleaned                 atomic.Int64 // unix nanos of the last full pass
@@ -64,6 +93,52 @@ func New(cfg Config) (*Store, error) {
 	if cfg.ScrubPass == 0 {
 		cfg.ScrubPass = DefaultScrubPass
 	}
+	if cfg.MaxWrites < 0 {
+		return nil, fmt.Errorf("maxWrites %d: want >= 0", cfg.MaxWrites)
+	}
+	if cfg.MaxWrites == 0 {
+		cfg.MaxWrites = DefaultMaxWrites
+	}
+	if cfg.MaxReads < 0 {
+		return nil, fmt.Errorf("maxReads %d: want >= 0", cfg.MaxReads)
+	}
+	if cfg.MaxReads == 0 {
+		cfg.MaxReads = DefaultMaxReads
+	}
+	if cfg.WriteBuf < 0 {
+		return nil, fmt.Errorf("writeBuf %d: want >= 0", cfg.WriteBuf)
+	}
+	if cfg.WriteBuf == 0 {
+		cfg.WriteBuf = DefaultWriteBuf
+	}
+	if cfg.WriteBuf < erasure.BlockSize {
+		return nil, fmt.Errorf("writeBuf %d: want >= %d", cfg.WriteBuf, erasure.BlockSize)
+	}
+	if cfg.MaxWriteMem < 0 {
+		return nil, fmt.Errorf("maxWriteMem %d: want >= 0", cfg.MaxWriteMem)
+	}
+	if cfg.MaxWriteMem == 0 {
+		cfg.MaxWriteMem = max(DefaultMaxWriteMem, cfg.WriteBuf)
+	}
+	if cfg.MaxWriteMem < cfg.WriteBuf {
+		return nil, fmt.Errorf("maxWriteMem %d: want >= writeBuf (%d)", cfg.MaxWriteMem, cfg.WriteBuf)
+	}
+	if cfg.MaxDirty < 0 {
+		return nil, fmt.Errorf("maxDirty %d: want >= 0", cfg.MaxDirty)
+	}
+	if cfg.MaxDirty == 0 {
+		cfg.MaxDirty = max(DefaultMaxDirty, cfg.WriteBuf)
+	}
+	if cfg.MaxDirty < cfg.WriteBuf {
+		return nil, fmt.Errorf("maxDirty %d: want >= writeBuf (%d)", cfg.MaxDirty, cfg.WriteBuf)
+	}
+	cfg.WriteBuf &^= 4095
+	if cfg.MaxWriteRate < 0 {
+		return nil, fmt.Errorf("maxWriteRate %d: want >= 0", cfg.MaxWriteRate)
+	}
+	if cfg.MaxReadRate < 0 {
+		return nil, fmt.Errorf("maxReadRate %d: want >= 0", cfg.MaxReadRate)
+	}
 	stores, err := cfg.DB.Stores(context.Background())
 	if err != nil {
 		return nil, err
@@ -72,7 +147,20 @@ func New(cfg Config) (*Store, error) {
 	for _, st := range stores {
 		known[st.ID] = true
 	}
-	s := &Store{Config: cfg, disks: map[db.UUID]*disk{}, mux: http.NewServeMux()}
+	s := &Store{
+		Config: cfg,
+		disks:  map[db.UUID]*disk{},
+		mux:    http.NewServeMux(),
+		writePool: sync.Pool{New: func() any {
+			b := make([]byte, cfg.WriteBuf+erasure.BlockSize+4)
+			return &b
+		}},
+		readPool: sync.Pool{New: func() any {
+			b := make([]byte, readBufSize)
+			return &b
+		}},
+	}
+	maxDirtyFiles := int(max(4, min(64, cfg.MaxDirty/(1<<20))))
 	for _, dir := range cfg.Dirs {
 		id, err := storeID(dir)
 		if err != nil {
@@ -83,7 +171,16 @@ func New(cfg Config) (*Store, error) {
 			log.Printf("skipping disk %s: store %s has shards but no stores row (wrong -keyspace or -cassandra, or a decommissioned disk), empty it to reuse it", dir, id)
 			continue
 		}
-		d := &disk{id: id, dir: dir}
+		d := &disk{
+			id:         id,
+			dir:        dir,
+			writeSem:   make(chan struct{}, cfg.MaxWrites),
+			readSem:    make(chan struct{}, cfg.MaxReads),
+			bufs:       newBufBudget(cfg.MaxWriteMem),
+			wb:         newWriteback(dir, cfg.MaxDirty, maxDirtyFiles),
+			writeLimit: shard.NewRateLimiter(cfg.MaxWriteRate),
+			readLimit:  shard.NewRateLimiter(cfg.MaxReadRate),
+		}
 		s.disks[id] = d
 		s.list = append(s.list, d)
 	}
@@ -93,6 +190,13 @@ func New(cfg Config) (*Store, error) {
 	s.mux.HandleFunc("PUT /v1/{store}/{file}/{shard}", s.put)
 	s.mux.HandleFunc("GET /v1/{store}/{file}/{shard}", s.get)
 	return s, nil
+}
+
+// Close drains pending writebacks on every disk after the HTTP server stops.
+func (s *Store) Close() {
+	for _, d := range s.list {
+		d.wb.drain()
+	}
 }
 
 func (s *Store) IDs() []db.UUID {
@@ -125,7 +229,12 @@ func storeID(dir string) (db.UUID, error) {
 
 // hasShards reports whether dir holds any prefix dir.
 func hasShards(dir string) bool {
-	entries, _ := os.ReadDir(dir)
+	f, err := openDirNoAtime(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	entries, _ := f.ReadDir(-1)
 	for _, e := range entries {
 		if _, ok := hexByte(e.Name()); ok && e.IsDir() {
 			return true
@@ -173,6 +282,17 @@ func (s *Store) target(w http.ResponseWriter, r *http.Request) (*disk, string, b
 	return d, d.path(fid, k), true
 }
 
+type clientError struct{ err error }
+
+func (e clientError) Error() string { return e.err.Error() }
+func (e clientError) Unwrap() error { return e.err }
+
+func (s *Store) putCharge(size int64) int64 {
+	total := int64(len(shard.Magic)) + size
+	minCharge := min(s.MaxWriteMem, max(int64(erasure.BlockSize), s.MaxWriteMem/256))
+	return min(max(total, minCharge), s.WriteBuf)
+}
+
 // put answers before reading the body when it can't take the shard, so with
 // Expect: 100-continue the serve hasn't sent any data yet.
 func (s *Store) put(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +303,10 @@ func (s *Store) put(w http.ResponseWriter, r *http.Request) {
 	size := r.ContentLength
 	if size < 0 {
 		http.Error(w, "Content-Length required", http.StatusLengthRequired)
+		return
+	}
+	if size < 4 {
+		http.Error(w, "shard too short", http.StatusBadRequest)
 		return
 	}
 	free, total, err := diskSpace(d.dir)
@@ -200,67 +324,201 @@ func (s *Store) put(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "disk full", http.StatusInsufficientStorage)
 		return
 	}
+	charge := s.putCharge(size)
+	if !d.bufs.acquire(r.Context(), charge, busyWait) {
+		if r.Context().Err() == nil {
+			d.busy.Add(1)
+			http.Error(w, "disk busy", http.StatusServiceUnavailable)
+		}
+		return
+	}
+	defer d.bufs.release(charge)
 	r.Body.Read(nil) // checks passed: 100 Continue now, creating the file can be slow
-	if err := writeShard(path, r.Body, size, http.NewResponseController(w)); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if err := s.writeShard(r.Context(), d, path, r.Body, size, http.NewResponseController(w)); err != nil {
+		code := http.StatusInternalServerError
+		var ce clientError
+		if errors.As(err, &ce) {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
 }
 
-func writeShard(path string, body io.Reader, size int64, rc *http.ResponseController) error {
+func (s *Store) writeShard(ctx context.Context, d *disk, path string, body io.Reader, size int64, rc *http.ResponseController) error {
 	if size < 4 {
-		return errors.New("shard too short")
+		return clientError{errors.New("shard too short")}
 	}
+	total := int64(len(shard.Magic)) + size
+	if total <= s.WriteBuf {
+		return s.writeShardSingle(ctx, d, path, body, size, total, rc)
+	}
+	return s.writeShardMulti(ctx, d, path, body, size, total, rc)
+}
+
+func (s *Store) writeShardSingle(ctx context.Context, d *disk, path string, body io.Reader, size, total int64, rc *http.ResponseController) error {
+	// exact-sized slice (not writePool) so tiny PUTs stay within bufBudget's per-PUT charge
+	buf := make([]byte, total)
+	off := copy(buf, shard.Magic)
+	var deadlineAt time.Time
+	for left := size; left > 0; {
+		n := int(min(left, int64(erasure.BlockSize+4)))
+		if rc != nil {
+			if now := time.Now(); now.Sub(deadlineAt) >= time.Second {
+				rc.SetReadDeadline(now.Add(shard.Stall))
+				deadlineAt = now
+			}
+		}
+		if _, err := io.ReadFull(body, buf[off:off+n]); err != nil {
+			return clientError{err}
+		}
+		if _, good := shard.Check(buf[off : off+n]); !good {
+			return clientError{errors.New("bad CRC")}
+		}
+		off += n
+		left -= int64(n)
+	}
+	if err := acquireSem(ctx, d.writeSem); err != nil {
+		return err
+	}
+	defer func() { <-d.writeSem }()
+	if err := d.writeLimit.Wait(ctx, total); err != nil {
+		return err
+	}
+	// skip fallocate: delalloc gives one contiguous extent without unwritten-extent conversion
 	f, err := createTemp(path)
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	ok := false
-	defer func() {
+	if _, err := f.Write(buf); err != nil {
 		f.Close()
-		if !ok {
+		os.Remove(tmp)
+		return err
+	}
+	syncFileRangeWrite(f, 0, total)
+	if err := os.Rename(tmp, path); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	buf = nil
+	d.wb.add(f, 0, total)
+	return nil
+}
+
+func (s *Store) writeShardMulti(ctx context.Context, d *disk, path string, body io.Reader, size, total int64, rc *http.ResponseController) error {
+	bp := s.writePool.Get().(*[]byte)
+	buf := *bp
+	defer s.writePool.Put(bp)
+
+	var (
+		f       *os.File
+		tmp     string
+		ok      bool
+		fileOff int64
+		prevOff int64
+		prevLen int64
+	)
+	defer func() {
+		if f != nil {
+			f.Close()
+		}
+		if !ok && tmp != "" {
 			os.Remove(tmp)
 		}
 	}()
-	preallocate(f, int64(len(shard.Magic))+size)
-	if _, err := f.WriteString(shard.Magic); err != nil {
-		return err
-	}
-	var buf []byte
-	if size >= erasure.BlockSize+4 {
-		buf = blockPool.Get().([]byte)
-		defer blockPool.Put(buf)
-	} else {
-		buf = make([]byte, size)
-	}
-	var deadlineAt time.Time
-	for left := size; left > 0; {
-		n := min(left, int64(len(buf)))
-		if now := time.Now(); now.Sub(deadlineAt) >= time.Second {
-			rc.SetReadDeadline(now.Add(shard.Stall))
-			deadlineAt = now
-		}
-		if _, err := io.ReadFull(body, buf[:n]); err != nil {
+
+	flush := func(n int, final bool) error {
+		if err := acquireSem(ctx, d.writeSem); err != nil {
 			return err
 		}
-		if _, good := shard.Check(buf[:n]); !good {
-			return errors.New("bad CRC")
+		defer func() { <-d.writeSem }()
+		if err := d.writeLimit.Wait(ctx, int64(n)); err != nil {
+			return err
+		}
+		if f == nil {
+			if !final {
+				d.wb.drain()
+			}
+			var err error
+			f, err = createTemp(path)
+			if err != nil {
+				return err
+			}
+			tmp = f.Name()
+			if !final {
+				preallocate(f, total)
+			}
 		}
 		if _, err := f.Write(buf[:n]); err != nil {
 			return err
 		}
-		left -= n
+		if final {
+			syncFileRangeWrite(f, fileOff, int64(n))
+			if err := os.Rename(tmp, path); err != nil {
+				return err
+			}
+			waitOff := fileOff
+			if prevLen > 0 {
+				waitOff = prevOff
+			}
+			wf := f
+			f = nil
+			ok = true
+			d.wb.add(wf, waitOff, fileOff+int64(n)-waitOff)
+			return nil
+		}
+		syncFileRangeWrite(f, fileOff, int64(n))
+		if s.MaxDirty >= 2*s.WriteBuf {
+			if prevLen > 0 {
+				if err := syncFileRangeWait(f, prevOff, prevLen); err != nil {
+					return err
+				}
+				dontNeedRange(f, prevOff, prevLen)
+			}
+			prevOff, prevLen = fileOff, int64(n)
+		} else {
+			if err := syncFileRangeWait(f, fileOff, int64(n)); err != nil {
+				return err
+			}
+			dontNeedRange(f, fileOff, int64(n))
+		}
+		fileOff += int64(n)
+		return nil
 	}
-	if err := f.Close(); err != nil {
-		return err
+
+	buffered := copy(buf, shard.Magic)
+	var deadlineAt time.Time
+	for left := size; left > 0; {
+		n := int(min(left, int64(erasure.BlockSize+4)))
+		if rc != nil {
+			if now := time.Now(); now.Sub(deadlineAt) >= time.Second {
+				rc.SetReadDeadline(now.Add(shard.Stall))
+				deadlineAt = now
+			}
+		}
+		if _, err := io.ReadFull(body, buf[buffered:buffered+n]); err != nil {
+			return clientError{err}
+		}
+		if _, good := shard.Check(buf[buffered : buffered+n]); !good {
+			return clientError{errors.New("bad CRC")}
+		}
+		buffered += n
+		left -= int64(n)
+		// slack absorbs a short trailing block so 8 MiB shards land in two 4 MiB writes
+		if int64(buffered) >= s.WriteBuf && int64(buffered)+left > int64(len(buf)) {
+			aligned := buffered &^ 4095
+			if err := flush(aligned, false); err != nil {
+				return err
+			}
+			rem := buffered - aligned
+			copy(buf[:rem], buf[aligned:buffered])
+			buffered = rem
+		}
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	ok = true
-	return nil
+	return flush(buffered, true)
 }
 
 func createTemp(path string) (*os.File, error) {
@@ -287,11 +545,11 @@ func create(path string) (*os.File, error) {
 }
 
 func (s *Store) get(w http.ResponseWriter, r *http.Request) {
-	_, path, ok := s.target(w, r)
+	d, path, ok := s.target(w, r)
 	if !ok {
 		return
 	}
-	f, err := os.Open(path)
+	f, err := openNoAtime(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		http.NotFound(w, r)
 		return
@@ -301,11 +559,14 @@ func (s *Store) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	sequential(f)
 	st, err := f.Stat()
 	var magic [len(shard.Magic)]byte
 	if err == nil {
+		if serr := acquireSem(r.Context(), d.readSem); serr != nil {
+			return
+		}
 		_, err = io.ReadFull(f, magic[:])
+		<-d.readSem
 	}
 	if err != nil || string(magic[:]) != shard.Magic {
 		http.Error(w, fmt.Sprintf("not a shard file: %v", err), http.StatusInternalServerError)
@@ -313,24 +574,167 @@ func (s *Store) get(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	hdr := int64(len(shard.Magic))
-	http.ServeContent(w, r, "", time.Time{}, &deadlineReader{
-		SectionReader: io.NewSectionReader(f, hdr, st.Size()-hdr),
+	size := st.Size() - hdr
+	cr := &chunkReader{
+		SectionReader: io.NewSectionReader(f, hdr, size),
+		ctx:           r.Context(),
+		d:             d,
+		f:             f,
 		rc:            http.NewResponseController(w),
-	})
-}
-
-type deadlineReader struct {
-	*io.SectionReader
-	rc   *http.ResponseController
-	last time.Time
-}
-
-func (d *deadlineReader) Read(p []byte) (int, error) {
-	if now := time.Now(); now.Sub(d.last) >= time.Second {
-		d.rc.SetWriteDeadline(now.Add(shard.Stall))
-		d.last = now
+		pool:          &s.readPool,
+		hdr:           hdr,
+		size:          size,
+		end:           parseRangeEnd(r.Header.Get("Range"), size),
+		evictAfter:    s.WriteBuf,
+		evictedTo:     (hdr + 4095) &^ 4095,
 	}
-	return d.SectionReader.Read(p)
+	defer cr.close()
+	http.ServeContent(w, r, "", time.Time{}, cr)
+}
+
+func parseRangeEnd(h string, size int64) int64 {
+	if h == "" || size == 0 || strings.Contains(h, ",") {
+		return size
+	}
+	spec, ok := strings.CutPrefix(h, "bytes=")
+	if !ok {
+		return size
+	}
+	a, b, ok := strings.Cut(spec, "-")
+	if !ok {
+		return size
+	}
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return size
+	}
+	if _, err := strconv.ParseInt(a, 10, 64); err != nil {
+		return size
+	}
+	e, err := strconv.ParseInt(b, 10, 64)
+	if err != nil || e < 0 {
+		return size
+	}
+	return min(e, size-1) + 1
+}
+
+type chunkReader struct {
+	*io.SectionReader
+	ctx        context.Context
+	d          *disk
+	f          *os.File
+	rc         *http.ResponseController
+	pool       *sync.Pool
+	hdr        int64
+	size       int64
+	end        int64
+	evictAfter int64
+
+	bp        *[]byte
+	buf       []byte
+	pos, n    int
+	off       int64
+	err       error
+	totalRead int64
+	evictedTo int64
+	seqSet    bool
+	last      time.Time
+}
+
+func (cr *chunkReader) Seek(offset int64, whence int) (int64, error) {
+	cr.pos, cr.n, cr.err = 0, 0, nil
+	newOff, err := cr.SectionReader.Seek(offset, whence)
+	if err == nil {
+		cr.off = newOff
+		cr.evictedTo = (cr.hdr + newOff + 4095) &^ 4095
+	}
+	return newOff, err
+}
+
+func (cr *chunkReader) Read(p []byte) (int, error) {
+	if now := time.Now(); now.Sub(cr.last) >= time.Second {
+		cr.rc.SetWriteDeadline(now.Add(shard.Stall))
+		cr.last = now
+	}
+	if cr.pos < cr.n {
+		copied := copy(p, cr.buf[cr.pos:cr.n])
+		cr.pos += copied
+		cr.off += int64(copied)
+		if cr.pos == cr.n && cr.err != nil {
+			err := cr.err
+			cr.err = nil
+			return copied, err
+		}
+		return copied, nil
+	}
+	if cr.err != nil {
+		err := cr.err
+		cr.err = nil
+		return 0, err
+	}
+	if cr.off >= cr.size {
+		return 0, io.EOF
+	}
+	rem := cr.end - cr.off
+	if rem <= 0 {
+		rem = cr.size - cr.off
+	}
+	if cr.buf == nil {
+		if rem >= erasure.BlockSize {
+			cr.bp = cr.pool.Get().(*[]byte)
+			cr.buf = *cr.bp
+		} else {
+			cr.buf = make([]byte, rem)
+		}
+	}
+	want := int(min(int64(len(cr.buf)), rem))
+	fileOff := cr.hdr + cr.off
+	if want > 4096 && int64(want) < rem {
+		if aligned := int(((fileOff + int64(want)) &^ 4095) - fileOff); aligned > 0 {
+			want = aligned
+		}
+	}
+	if !cr.seqSet && cr.totalRead >= readBufSize {
+		sequential(cr.f)
+		cr.seqSet = true
+	}
+	if err := acquireSem(cr.ctx, cr.d.readSem); err != nil {
+		return 0, err
+	}
+	n, err := cr.SectionReader.Read(cr.buf[:want])
+	<-cr.d.readSem
+	if n > 0 {
+		cr.totalRead += int64(n)
+		if rerr := cr.d.readLimit.Wait(cr.ctx, int64(n)); rerr != nil {
+			return 0, rerr
+		}
+		if cr.totalRead > cr.evictAfter {
+			if alignedEnd := (fileOff + int64(n)) &^ 4095; alignedEnd > cr.evictedTo {
+				dontNeedRange(cr.f, cr.evictedTo, alignedEnd-cr.evictedTo)
+				cr.evictedTo = alignedEnd
+			}
+		}
+		copied := copy(p, cr.buf[:n])
+		cr.pos = copied
+		cr.n = n
+		cr.off += int64(copied)
+		if copied < n {
+			if err != nil && err != io.EOF {
+				cr.err = err
+			}
+			return copied, nil
+		}
+		return copied, err
+	}
+	return 0, err
+}
+
+func (cr *chunkReader) close() {
+	if cr.bp != nil {
+		cr.pool.Put(cr.bp)
+		cr.bp = nil
+		cr.buf = nil
+	}
 }
 
 func writeSync(path string, b []byte) error {
@@ -345,6 +749,36 @@ func writeSync(path string, b []byte) error {
 	if err := f.Sync(); err != nil {
 		return err
 	}
+	return f.Close()
+}
+
+// probeWrite overwrites a fixed 4 KiB file with fdatasync to avoid ext4 journal commits.
+func probeWrite(path string) error {
+	var buf [probeSize]byte
+	copy(buf[:], time.Now().UTC().Format(time.RFC3339Nano))
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteAt(buf[:], 0); err != nil {
+		return err
+	}
+	if st.Size() != probeSize {
+		if err := f.Truncate(probeSize); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+	} else if err := fdatasync(f); err != nil {
+		return err
+	}
+	dontNeed(f)
 	return f.Close()
 }
 
@@ -368,9 +802,9 @@ func (s *Store) beat(ctx context.Context, d *disk, addr string) {
 	}
 }
 
-// probe writes and fsyncs a small file and returns the bytes left for uploads.
+// probe overwrites and fdatasyncs a fixed 4 KiB file and returns bytes left for uploads.
 func (s *Store) probe(d *disk) (int64, error) {
-	if err := writeSync(filepath.Join(d.dir, "probe"), []byte(time.Now().String())); err != nil {
+	if err := probeWrite(filepath.Join(d.dir, "probe")); err != nil {
 		return 0, err
 	}
 	free, total, err := diskSpace(d.dir)

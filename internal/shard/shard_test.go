@@ -2,6 +2,7 @@ package shard
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -77,5 +78,37 @@ func TestListen(t *testing.T) {
 	b, _ := io.ReadAll(c)
 	if string(b) != "ok" {
 		t.Errorf("read %q", b)
+	}
+}
+
+func TestRateLimiter(t *testing.T) {
+	var nilRL *RateLimiter
+	if err := nilRL.Wait(context.Background(), 1<<20); err != nil {
+		t.Fatalf("nil limiter: %v", err)
+	}
+	rl := NewRateLimiter(1 << 20) // 1 MiB/s
+	start := time.Now()
+	for range 3 {
+		if err := rl.Wait(context.Background(), 128<<10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// first is immediate, next two wait ~125ms each
+	if took := time.Since(start); took < 200*time.Millisecond {
+		t.Errorf("3x128KiB at 1MiB/s took %v, want >= 200ms", took)
+	}
+	// cancelled wait refunds its reservation
+	cctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := rl.Wait(cctx, 2<<20); err == nil {
+		t.Error("cancelled wait succeeded")
+	}
+	time.Sleep(150 * time.Millisecond)
+	s2 := time.Now()
+	if err := rl.Wait(context.Background(), 64<<10); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(s2); took > 100*time.Millisecond {
+		t.Errorf("after cancelled wait refund, took %v", took)
 	}
 }

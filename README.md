@@ -97,6 +97,7 @@ Run `filescale <command> -h` to see all flags.
 | `-smallFileSize` | d/p × 512 KiB | files smaller than this are replicated instead of erasure-coded |
 | `-slowRead` | 500ms | how long to wait on a slow store before reading parity (~50ms for NVMe) |
 | `-repairAfter` | 24h | rebuild a store's shards after it has been down this long |
+| `-repairRate` | 0 (off) | optional per-serve repair write cap in bytes/s (e.g. `10M`) |
 | `-noRepair` | off | disable background repairs on this serve (other serves handle its buckets) |
 | `-token` | `$FILESCALE_TOKEN` (no auth if unset) | bearer token for clients |
 | `-tokenFor` | both | require `-token` for `upload` or `download` only |
@@ -110,6 +111,13 @@ Run `filescale <command> -h` to see all flags.
 | `-minFreeSpace` | 5 | percent of each disk reserved from uploads (repairs can still use it) |
 | `-scrubPass` | 672h | duration of one scrub pass (28 days) |
 | `-scrubGap` | 24h | pause between scrub passes |
+| `-maxWrites` | 1 | max concurrent disk writers per `-dir` |
+| `-maxReads` | 4 | max concurrent disk read syscalls per `-dir` |
+| `-writeBuf` | 4MiB | per-PUT userspace write buffer size (`>= 64KiB`) |
+| `-maxWriteMem` | 64MiB | max PUT write buffer memory per `-dir` (`>= -writeBuf`) |
+| `-maxDirty` | 16MiB | max dirty kernel writeback bytes per `-dir` (`>= -writeBuf`) |
+| `-maxWriteRate` | 0 (off) | optional per-`-dir` disk write cap in bytes/s (e.g. `20M`) |
+| `-maxReadRate` | 0 (off) | optional per-`-dir` disk read cap in bytes/s (e.g. `30M`) |
 
 ## Build
 
@@ -269,10 +277,10 @@ Files up to 64 MiB fit in a single part and are re-uploaded from the start. Unfi
   - `-noRepair` disables background repairs on a serve (its buckets are split across the remaining serves; keep at least one serve running repairs).
 - **Plain HTTP**: There is no TLS. `-token` and `-metricsAuth` stop unauthenticated requests, but traffic is still unencrypted.
   - Keep serves, stores, and metrics on a private network. `-metricsPort` has no auth unless `-metricsAuth` is set, and its labels include store addresses and disk paths.
-- **Store disks**: Use XFS (or ext4) mounted with `noatime`.
-  - Set `read_ahead_kb` to 1-4 MiB on HDDs (the default is 128 KiB).
-  - Keep `vm.dirty_bytes` low enough that dirty pages flush within a minute under sustained writes.
-  - Use `mq-deadline` (default on most HDDs) so writeback doesn't starve reads, or try `bfq` if read latency degrades during uploads.
+- **Store disks**: Store defaults are tuned for spinning HDDs and shared hosts (`-maxWrites 1`, `-maxReads 4`, `-writeBuf 4MiB`, `-maxWriteMem 64MiB`, `-maxDirty 16MiB`, `O_NOATIME`, and bounded `sync_file_range` + `FADV_DONTNEED` writeback).
+  - On shared hosting slots with strict I/O budgets, add `-maxWriteRate` / `-maxReadRate` on `store` and `-repairRate` on `serve`, or lower `-maxDirty` (e.g. `8M`).
+  - On dedicated NVMe/SSD hosts, raise `-maxWrites`, `-maxReads`, `-maxDirty`, and `-maxWriteMem` (e.g. `-maxWrites 4 -maxReads 16 -maxDirty 64M -maxWriteMem 256M`).
+  - On dedicated hosts you control, use XFS (or ext4) mounted with `noatime`, set `read_ahead_kb` to 1-4 MiB on HDDs, keep `vm.dirty_bytes` low, and use `mq-deadline` (or `bfq` if read latency degrades during uploads).
 - **Upgrades (rolling restarts)**: Upgrade stores first, then serves.
   - Atomically replace the binary (`install -m 755 filescale.new /usr/local/bin/filescale` or `mv`; never `cp` over a running binary) and send `SIGHUP` to the parent (`kill -HUP <pid>` or `systemctl reload`).
   - Changing flags requires a full restart.
@@ -356,6 +364,10 @@ Recommended alerts:
 | `filescale_disk_size_bytes` | gauge | `store`, `dir` | Total size of the disk |
 | `filescale_disk_failed` | gauge | `store`, `dir` | 1 if the disk failed its last probe (refuses shards and stops heartbeating) |
 | `filescale_disk_inflight_bytes` | gauge | `store`, `dir` | Bytes of shard PUTs in progress |
+| `filescale_disk_write_buf_bytes` | gauge | `store`, `dir` | PUT write buffer bytes currently reserved |
+| `filescale_disk_dirty_bytes` | gauge | `store`, `dir` | Bytes in kernel writeback tracked by the dirty window |
+| `filescale_disk_dirty_files` | gauge | `store`, `dir` | Shard files in kernel writeback tracked by the dirty window |
+| `filescale_disk_busy_total` | counter | `store`, `dir` | Shard PUTs rejected with 503 because the write buffer budget was full |
 | `filescale_scrub_rebuilt_blocks_total` | counter | `store`, `dir` | Corrupt or missing blocks rebuilt from other shards during scrub |
 | `filescale_scrub_missing_shards_total` | counter | `store`, `dir` | Missing shard files rebuilt in full during scrub |
 | `filescale_scrub_orphan_rows_total` | counter | `store`, `dir` | Index rows for unreferenced shards removed during scrub |

@@ -16,8 +16,10 @@ import (
 	"filescale/internal/shard"
 )
 
-// ahead is how early the next part's shards open, ~4 round trips at 100 ms and 1 Gbps.
-const ahead = 64 << 20
+const (
+	downloadLead = 2 * time.Second // open next part ~2s before current part ends
+	maxAhead     = 16 << 20        // never open next part more than 16 MiB early
+)
 
 func (s *Serve) download(w http.ResponseWriter, r *http.Request, name string) {
 	cd := "attachment"
@@ -93,9 +95,11 @@ type download struct {
 	l       erasure.Layout   // the part's
 	r       *shard.Reader    // the part's
 	next    *shard.Reader    // part+1, opened ahead
-	slow        map[db.UUID]bool // stores dropped for being slow, no part waits on them again
-	rebuilt     int
-	deadlineAt  time.Time
+	slow       map[db.UUID]bool // stores dropped for being slow, no part waits on them again
+	rebuilt    int
+	deadlineAt time.Time
+	partStart  time.Time
+	partSent   int64
 }
 
 func (d *download) Seek(off int64, whence int) (int64, error) {
@@ -123,12 +127,15 @@ func (d *download) Read(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if next := d.base(d.part + 1); d.next == nil && d.part+1 < d.f.NumParts() && d.end > next && next-d.pos <= ahead {
-		r, err := d.open(d.part+1, 0)
-		if err != nil {
-			return 0, err
+	if next := d.base(d.part + 1); d.next == nil && d.part+1 < d.f.NumParts() && d.end > next && d.partSent > 0 {
+		if rem := next - d.pos; rem <= min(maxAhead, d.l.Size/2) &&
+			float64(time.Since(d.partStart))*float64(rem)/float64(d.partSent) <= float64(downloadLead) {
+			r, err := d.open(d.part+1, 0)
+			if err != nil {
+				return 0, err
+			}
+			d.next = r
 		}
-		d.next = r
 	}
 	pos := d.pos - d.base(d.part)
 	ss := d.l.StripeSize()
@@ -154,6 +161,7 @@ func (d *download) Read(p []byte) (int, error) {
 		return 0, io.ErrUnexpectedEOF // a short block would spin ServeContent forever
 	}
 	d.pos += int64(n)
+	d.partSent += int64(n)
 	return n, nil
 }
 
@@ -177,6 +185,8 @@ func (d *download) start(i int) error {
 	}
 	d.part = i
 	d.l = erasure.Layout{Size: d.f.Part(i).Size, Data: d.f.DataShards}
+	d.partStart = time.Now()
+	d.partSent = 0
 	if d.r != nil {
 		return nil
 	}

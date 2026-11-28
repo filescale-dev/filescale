@@ -1,14 +1,17 @@
 package store
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,12 +38,7 @@ func (s *Store) Cleanup(ctx context.Context) error {
 // cleanDisk goes through d one prefix dir and its bucket at a time, spread evenly over pass
 // (bucket b starts b/65,536 of the way in), 0 = full speed.
 func (s *Store) cleanDisk(ctx context.Context, d *disk, pass time.Duration) error {
-	start, step := time.Now(), pass/db.Buckets
-	err := d.walk(func(bucket int, dir string, names []string) error {
-		sleep(ctx, time.Until(start.Add(step*time.Duration(bucket))))
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	err := d.walk(ctx, pass, func(bucket int, dir string, names []string) error {
 		rows, err := s.DB.Shards(ctx, d.id, bucket)
 		if err != nil { // skip it, the next pass retries
 			log.Printf("cleanup %s bucket %d: %v", d.dir, bucket, err)
@@ -75,13 +73,24 @@ func (s *Store) cleanDisk(ctx context.Context, d *disk, pass time.Duration) erro
 		for _, r := range rows {
 			keep[r.FileID] = true
 		}
-		for _, path := range gone {
+		for i, path := range gone {
 			if id, _, _ := parseName(filepath.Base(path)); keep[id] {
 				continue
 			}
 			log.Printf("cleanup: removing %s", path)
-			if os.Remove(path) == nil {
+			if err := acquireSem(ctx, d.writeSem); err != nil {
+				return err
+			}
+			rerr := os.Remove(path)
+			<-d.writeSem
+			if rerr == nil {
 				d.removed.Add(1)
+			}
+			if pass > 0 && i+1 < len(gone) {
+				sleep(ctx, 10*time.Millisecond)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
 		}
 		return ctx.Err()
@@ -138,6 +147,7 @@ func bucketOffset(pass time.Duration, b int) time.Duration {
 // scrubDisk scrubs one disk's buckets from p.next on, see pace.
 func (s *Store) scrubDisk(ctx context.Context, d *disk, p pace, since time.Time) error {
 	buf := make([]byte, erasure.BlockSize+4)
+	br := bufio.NewReaderSize(nil, readBufSize)
 	var failed int
 	var first error
 	for b := p.next; b < db.Buckets; b++ {
@@ -159,7 +169,7 @@ func (s *Store) scrubDisk(ctx context.Context, d *disk, p pace, since time.Time)
 			if row.Written.Before(since) {
 				continue
 			}
-			if _, err := s.scrubShard(ctx, d, row, buf); err != nil {
+			if _, err := s.scrubShard(ctx, d, row, buf, br); err != nil {
 				log.Printf("scrub %s shard %d: %v", row.FileID, row.Index, err)
 			}
 		}
@@ -230,7 +240,7 @@ func saveScrub(d *disk, st scrubState) {
 		last = st.last.UnixNano()
 	}
 	path := filepath.Join(d.dir, "scrub")
-	err := writeSync(path+".tmp", fmt.Appendf(nil, "%d %d %d\n", st.start.UnixNano(), st.next, last))
+	err := os.WriteFile(path+".tmp", fmt.Appendf(nil, "%d %d %d\n", st.start.UnixNano(), st.next, last), 0o644)
 	if err == nil {
 		err = os.Rename(path+".tmp", path)
 	}
@@ -262,7 +272,27 @@ func (s *Store) scrubLoop(ctx context.Context, d *disk) {
 	}
 }
 
-func (s *Store) scrubShard(ctx context.Context, d *disk, row db.Shard, buf []byte) (int64, error) {
+type diskSeqReader struct {
+	ctx context.Context
+	d   *disk
+	f   *os.File
+}
+
+func (r *diskSeqReader) Read(p []byte) (int, error) {
+	if err := acquireSem(r.ctx, r.d.readSem); err != nil {
+		return 0, err
+	}
+	n, err := r.f.Read(p)
+	<-r.d.readSem
+	if n > 0 {
+		if rerr := r.d.readLimit.Wait(r.ctx, int64(n)); rerr != nil {
+			return 0, rerr
+		}
+	}
+	return n, err
+}
+
+func (s *Store) scrubShard(ctx context.Context, d *disk, row db.Shard, buf []byte, br *bufio.Reader) (int64, error) {
 	f, err := s.DB.File(ctx, row.Name)
 	if err != nil {
 		return 0, err
@@ -310,11 +340,11 @@ func (s *Store) scrubShard(ctx context.Context, d *disk, row db.Shard, buf []byt
 	path := d.path(row.FileID, k)
 	l := erasure.Layout{Size: f.Size, Data: f.DataShards}
 	hdr := int64(len(shard.Magic))
-	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	file, err := openNoAtime(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		log.Printf("scrub: %s is missing, rebuilding it", path)
 		d.missing.Add(1)
-		if err := s.rebuildMissing(ctx, path, f, k, l); err != nil {
+		if err := s.rebuildMissing(ctx, d, path, f, k, l); err != nil {
 			return 0, err
 		}
 		d.blocks.Add(l.Stripes())
@@ -323,75 +353,87 @@ func (s *Store) scrubShard(ctx context.Context, d *disk, row db.Shard, buf []byt
 	if err != nil {
 		return 0, err
 	}
-	defer file.Close()
-	sequential(file)
+	if st, err := file.Stat(); err == nil && st.Size() >= readBufSize {
+		sequential(file)
+	}
+	dr := &diskSeqReader{ctx: ctx, d: d, f: file}
+	br.Reset(dr)
 	var magic [len(shard.Magic)]byte
-	if _, err := file.ReadAt(magic[:], 0); err != nil || string(magic[:]) != shard.Magic {
-		if _, err := file.WriteAt([]byte(shard.Magic), 0); err != nil {
-			return 0, err
+	_, merr := io.ReadFull(br, magic[:])
+	badMagic := merr != nil || string(magic[:]) != shard.Magic
+	if merr != nil {
+		if ctx.Err() != nil {
+			file.Close()
+			return 0, ctx.Err()
 		}
+		_, _ = file.Seek(hdr, io.SeekStart)
+		br.Reset(dr)
 	}
 	var bad []int64
 	var read int64
-	for st := range l.Stripes() {
+	stripes := l.Stripes()
+	for st := range stripes {
 		n := l.BlockLen(st) + 4
-		_, err := file.ReadAt(buf[:n], hdr+l.BlockOffset(st))
-		read += int64(n)
-		if _, ok := shard.Check(buf[:n]); err != nil || !ok {
+		got, rerr := io.ReadFull(br, buf[:n])
+		read += int64(got)
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			for rest := st; rest < stripes; rest++ {
+				bad = append(bad, rest)
+			}
+			break
+		}
+		if rerr != nil {
+			if ctx.Err() != nil {
+				file.Close()
+				return read, ctx.Err()
+			}
+			bad = append(bad, st)
+			_, _ = file.Seek(hdr+l.BlockOffset(st+1), io.SeekStart)
+			br.Reset(dr)
+			continue
+		}
+		if _, ok := shard.Check(buf[:n]); !ok {
 			bad = append(bad, st)
 		}
 	}
-	if len(bad) == 0 {
+	if !badMagic && len(bad) == 0 {
 		dontNeed(file)
+		file.Close()
 		return read, nil
 	}
-	if err := s.rebuild(ctx, file, f, k, bad); err != nil {
+	file.Close()
+	rw, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
 		return read, err
 	}
-	d.blocks.Add(int64(len(bad)))
+	defer rw.Close()
+	if badMagic {
+		if err := acquireSem(ctx, d.writeSem); err != nil {
+			return read, err
+		}
+		_, werr := rw.WriteAt([]byte(shard.Magic), 0)
+		if werr == nil {
+			werr = syncFileRangeWait(rw, 0, hdr)
+		}
+		<-d.writeSem
+		if werr != nil {
+			return read, werr
+		}
+	}
+	if len(bad) > 0 {
+		if err := s.rebuild(ctx, d, rw, f, k, bad); err != nil {
+			return read, err
+		}
+		d.blocks.Add(int64(len(bad)))
+	}
+	dontNeed(rw)
 	return read, nil
 }
 
-func (s *Store) rebuildMissing(ctx context.Context, path string, f *db.File, k int, l erasure.Layout) error {
-	file, err := createTemp(path)
-	if err != nil {
-		return err
-	}
-	tmp := file.Name()
-	ok := false
-	defer func() {
-		file.Close()
-		if !ok {
-			os.Remove(tmp)
-		}
-	}()
-	preallocate(file, int64(len(shard.Magic))+l.ShardSize())
-	if _, err := file.WriteString(shard.Magic); err != nil {
-		return err
-	}
-	bad := make([]int64, l.Stripes())
-	for i := range bad {
-		bad[i] = int64(i)
-	}
-	if err := s.rebuild(ctx, file, f, k, bad); err != nil {
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	ok = true
-	return nil
-}
-
-// rebuild rewrites bad blocks of shard k in place from the file's other shards,
-// one reader per run of consecutive bad blocks.
-func (s *Store) rebuild(ctx context.Context, file *os.File, f *db.File, k int, bad []int64) error {
+func (s *Store) storeAddrs(ctx context.Context, f *db.File) ([]string, error) {
 	stores, err := s.DB.Stores(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	addr := map[db.UUID]string{}
 	for _, st := range stores {
@@ -401,45 +443,150 @@ func (s *Store) rebuild(ctx context.Context, file *os.File, f *db.File, k int, b
 	for i, id := range f.Stores {
 		addrs[i] = addr[id]
 	}
+	return addrs, nil
+}
+
+type rebuildStream struct {
+	r   *shard.Reader
+	k   int
+	st  int64
+	end int64
+	cur []byte
+	crc [4]byte
+	rem []byte
+}
+
+func (rs *rebuildStream) Read(p []byte) (int, error) {
+	if len(rs.cur) == 0 && len(rs.rem) == 0 {
+		if rs.st > rs.end {
+			return 0, io.EOF
+		}
+		b, err := rs.r.Block(rs.st, rs.k)
+		if err != nil {
+			return 0, err
+		}
+		rs.st++
+		binary.LittleEndian.PutUint32(rs.crc[:], shard.CRC(b))
+		rs.cur = b
+		rs.rem = rs.crc[:]
+	}
+	n := copy(p, rs.cur)
+	rs.cur = rs.cur[n:]
+	if len(rs.cur) == 0 && len(rs.rem) > 0 && n < len(p) {
+		m := copy(p[n:], rs.rem)
+		rs.rem = rs.rem[m:]
+		n += m
+	}
+	return n, nil
+}
+
+func (s *Store) rebuildMissing(ctx context.Context, d *disk, path string, f *db.File, k int, l erasure.Layout) error {
+	addrs, err := s.storeAddrs(ctx, f)
+	if err != nil {
+		return err
+	}
+	r, err := shard.NewReader(ctx, s.Client, f, addrs, 0, l.Stripes()-1)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	r.Bad(k)
+	rs := &rebuildStream{r: r, k: k, end: l.Stripes() - 1}
+	return s.writeShard(ctx, d, path, rs, l.ShardSize(), nil)
+}
+
+// rebuild rewrites bad blocks of shard k in place from the file's other shards,
+// one reader per run of consecutive bad blocks.
+func (s *Store) rebuild(ctx context.Context, d *disk, file *os.File, f *db.File, k int, bad []int64) error {
+	addrs, err := s.storeAddrs(ctx, f)
+	if err != nil {
+		return err
+	}
 	l := erasure.Layout{Size: f.Size, Data: f.DataShards}
 	for i := 0; i < len(bad); {
 		j := i + 1
 		for j < len(bad) && bad[j] == bad[j-1]+1 {
 			j++
 		}
-		if err := s.rebuildBlocks(ctx, file, f, addrs, k, bad[i], bad[j-1], l); err != nil {
+		if err := s.rebuildBlocks(ctx, d, file, f, addrs, k, bad[i], bad[j-1], l); err != nil {
 			return err
 		}
 		log.Printf("scrub: rebuilt blocks %d-%d of %s shard %d", bad[i], bad[j-1], f.ID, k)
 		i = j
 	}
-	return file.Sync()
+	return nil
 }
 
-func (s *Store) rebuildBlocks(ctx context.Context, file *os.File, f *db.File, addrs []string, k int, first, last int64, l erasure.Layout) error {
+func (s *Store) rebuildBlocks(ctx context.Context, d *disk, file *os.File, f *db.File, addrs []string, k int, first, last int64, l erasure.Layout) error {
 	r, err := shard.NewReader(ctx, s.Client, f, addrs, first, last)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
 	r.Bad(k)
-	var block []byte
+	bp := s.writePool.Get().(*[]byte)
+	buf := *bp
+	defer s.writePool.Put(bp)
+
+	chunkOff := int64(len(shard.Magic)) + l.BlockOffset(first)
+	buffered := 0
+	flush := func() error {
+		if buffered == 0 {
+			return nil
+		}
+		if err := acquireSem(ctx, d.writeSem); err != nil {
+			return err
+		}
+		defer func() { <-d.writeSem }()
+		if err := d.writeLimit.Wait(ctx, int64(buffered)); err != nil {
+			return err
+		}
+		if _, err := file.WriteAt(buf[:buffered], chunkOff); err != nil {
+			return err
+		}
+		if err := syncFileRangeWait(file, chunkOff, int64(buffered)); err != nil {
+			return err
+		}
+		chunkOff += int64(buffered)
+		buffered = 0
+		return nil
+	}
 	for st := first; st <= last; st++ {
 		b, err := r.Block(st, k)
 		if err != nil {
 			return err
 		}
-		block = binary.LittleEndian.AppendUint32(append(block[:0], b...), shard.CRC(b))
-		if _, err := file.WriteAt(block, int64(len(shard.Magic))+l.BlockOffset(st)); err != nil {
-			return err
+		need := len(b) + 4
+		if buffered+need > len(buf) {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
+		copy(buf[buffered:], b)
+		binary.LittleEndian.PutUint32(buf[buffered+len(b):], shard.CRC(b))
+		buffered += need
 	}
-	return nil
+	return flush()
 }
 
-// walk calls fn for every prefix dir that holds files.
-func (d *disk) walk(fn func(bucket int, dir string, names []string) error) error {
-	tops, err := os.ReadDir(d.dir)
+func readDirNoAtime(dir string) ([]os.DirEntry, error) {
+	f, err := openDirNoAtime(dir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := f.ReadDir(-1)
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
+}
+
+// walk calls fn for every prefix dir that holds files, pacing every leaf dir over pass.
+func (d *disk) walk(ctx context.Context, pass time.Duration, fn func(bucket int, dir string, names []string) error) error {
+	start := time.Now()
+	tops, err := readDirNoAtime(d.dir)
 	if err != nil {
 		return err
 	}
@@ -448,7 +595,7 @@ func (d *disk) walk(fn func(bucket int, dir string, names []string) error) error
 		if !ok || !a.IsDir() {
 			continue
 		}
-		subs, err := os.ReadDir(filepath.Join(d.dir, a.Name()))
+		subs, err := readDirNoAtime(filepath.Join(d.dir, a.Name()))
 		if err != nil {
 			return err
 		}
@@ -457,19 +604,27 @@ func (d *disk) walk(fn func(bucket int, dir string, names []string) error) error
 			if !ok || !b.IsDir() {
 				continue
 			}
+			bucket := hi<<8 | lo
+			if pass > 0 {
+				sleep(ctx, time.Until(start.Add(bucketOffset(pass, bucket))))
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			dir := filepath.Join(d.dir, a.Name(), b.Name())
-			entries, err := os.ReadDir(dir)
+			lf, err := openDirNoAtime(dir)
 			if err != nil {
 				return err
 			}
-			if len(entries) == 0 {
+			names, err := lf.Readdirnames(-1)
+			lf.Close()
+			if err != nil {
+				return err
+			}
+			if len(names) == 0 {
 				continue
 			}
-			names := make([]string, len(entries))
-			for i, e := range entries {
-				names[i] = e.Name()
-			}
-			if err := fn(hi<<8|lo, dir, names); err != nil {
+			if err := fn(bucket, dir, names); err != nil {
 				return err
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"filescale/internal/db"
@@ -71,4 +72,53 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 	return c.HTTP.Do(req)
+}
+
+// RateLimiter paces byte operations with GCRA virtual scheduling; nil is unlimited.
+type RateLimiter struct {
+	mu   sync.Mutex
+	rate int64 // bytes/s
+	next time.Time
+}
+
+func NewRateLimiter(bytesPerSec int64) *RateLimiter {
+	if bytesPerSec <= 0 {
+		return nil
+	}
+	return &RateLimiter{rate: bytesPerSec}
+}
+
+func (r *RateLimiter) Wait(ctx context.Context, n int64) error {
+	if r == nil || n <= 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dur := time.Duration(float64(n) * float64(time.Second) / float64(r.rate))
+	if dur <= 0 {
+		return nil
+	}
+	r.mu.Lock()
+	now := time.Now()
+	if r.next.Before(now) {
+		r.next = now
+	}
+	wait := r.next.Sub(now)
+	r.next = r.next.Add(dur)
+	r.mu.Unlock()
+	if wait <= 0 {
+		return nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		r.mu.Lock()
+		r.next = r.next.Add(-dur)
+		r.mu.Unlock()
+		return ctx.Err()
+	}
 }

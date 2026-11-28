@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -47,6 +48,7 @@ type serveOpts struct {
 	smallFileSize int
 	slowRead      time.Duration
 	repairAfter   time.Duration
+	repairRate    byteSize
 	noRepair      bool
 	token         string
 	tokenFor      string
@@ -60,6 +62,13 @@ type storeOpts struct {
 	minFreeSpace int
 	scrubPass    time.Duration
 	scrubGap     time.Duration
+	maxWrites    int
+	maxReads     int
+	writeBuf     byteSize
+	maxWriteMem  byteSize
+	maxDirty     byteSize
+	maxWriteRate byteSize
+	maxReadRate  byteSize
 }
 
 func commonFlags(fs *flag.FlagSet) *commonOpts {
@@ -85,6 +94,7 @@ func serveFlags(fs *flag.FlagSet) *serveOpts {
 	fs.IntVar(&o.smallFileSize, "smallFileSize", 0, "files under this many bytes are replicated instead of erasure coded (default dataShards/parityShards × 512 KiB, 1 MiB for 8+4)")
 	fs.DurationVar(&o.slowRead, "slowRead", 500*time.Millisecond, "read a shard from parity when a store takes longer than this for a block (~50ms for NVMe)")
 	fs.DurationVar(&o.repairAfter, "repairAfter", 24*time.Hour, "rebuild a store's shards elsewhere once it has been down this long")
+	fs.Var(&o.repairRate, "repairRate", "optional per-serve repair write cap in bytes/s (e.g. 10M, 0 = unlimited)")
 	fs.BoolVar(&o.noRepair, "noRepair", false, "do not run repairs on this serve (other serves cover its buckets)")
 	fs.StringVar(&o.token, "token", "", "bearer token required on client requests (empty = $FILESCALE_TOKEN, else open)")
 	kindVar(fs, &o.tokenFor, "tokenFor", `require -token only for "upload" (PUT, DELETE) or "download" (GET, HEAD) requests (default both)`)
@@ -94,13 +104,78 @@ func serveFlags(fs *flag.FlagSet) *serveOpts {
 }
 
 func storeFlags(fs *flag.FlagSet) *storeOpts {
-	o := &storeOpts{dirs: []string{"./data"}}
+	o := &storeOpts{
+		dirs:        []string{"./data"},
+		writeBuf:    byteSize(store.DefaultWriteBuf),
+		maxWriteMem: byteSize(store.DefaultMaxWriteMem),
+		maxDirty:    byteSize(store.DefaultMaxDirty),
+	}
 	fs.IntVar(&o.port, "port", 8081, "HTTP port for shard traffic")
 	listVar(fs, &o.dirs, "dir", "comma-separated directories to keep shards in, one store_id each (default ./data)")
 	fs.IntVar(&o.minFreeSpace, "minFreeSpace", 5, "percent of each disk kept free: below it new upload shards are refused, repairs may use it")
 	fs.DurationVar(&o.scrubPass, "scrubPass", store.DefaultScrubPass, "how long a paced scrub pass takes")
 	fs.DurationVar(&o.scrubGap, "scrubGap", store.DefaultScrubGap, "pause between scrub passes")
+	fs.IntVar(&o.maxWrites, "maxWrites", store.DefaultMaxWrites, "max concurrent disk writers per -dir")
+	fs.IntVar(&o.maxReads, "maxReads", store.DefaultMaxReads, "max concurrent disk read syscalls per -dir")
+	fs.Var(&o.writeBuf, "writeBuf", "per-PUT userspace write buffer size (e.g. 4M, >= 64KiB)")
+	fs.Var(&o.maxWriteMem, "maxWriteMem", "max PUT write buffer memory per -dir (e.g. 64M, >= -writeBuf)")
+	fs.Var(&o.maxDirty, "maxDirty", "max dirty kernel writeback bytes per -dir (e.g. 16M, >= -writeBuf)")
+	fs.Var(&o.maxWriteRate, "maxWriteRate", "optional per-dir disk write cap in bytes/s (e.g. 20M, 0 = unlimited)")
+	fs.Var(&o.maxReadRate, "maxReadRate", "optional per-dir disk read cap in bytes/s (e.g. 30M, 0 = unlimited)")
 	return o
+}
+
+type byteSize int64
+
+func (b *byteSize) String() string {
+	v := int64(*b)
+	switch {
+	case v == 0:
+		return "0"
+	case v%(1<<30) == 0:
+		return fmt.Sprintf("%dGiB", v>>30)
+	case v%(1<<20) == 0:
+		return fmt.Sprintf("%dMiB", v>>20)
+	case v%(1<<10) == 0:
+		return fmt.Sprintf("%dKiB", v>>10)
+	default:
+		return strconv.FormatInt(v, 10)
+	}
+}
+
+func (b *byteSize) Set(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return errors.New("empty byte size")
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return fmt.Errorf("invalid byte size %q", s)
+	}
+	n, err := strconv.ParseInt(s[:i], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid byte size %q: %w", s, err)
+	}
+	var mult int64 = 1
+	switch strings.ToUpper(strings.TrimSpace(s[i:])) {
+	case "", "B":
+	case "K", "KB", "KIB":
+		mult = 1 << 10
+	case "M", "MB", "MIB":
+		mult = 1 << 20
+	case "G", "GB", "GIB":
+		mult = 1 << 30
+	default:
+		return fmt.Errorf("unknown byte size suffix in %q", s)
+	}
+	if n > math.MaxInt64/mult {
+		return fmt.Errorf("byte size %q overflows", s)
+	}
+	*b = byteSize(n * mult)
+	return nil
 }
 
 func listVar(fs *flag.FlagSet, p *[]string, name, usage string) {
@@ -196,6 +271,28 @@ func main() {
 		}
 		if o.scrubGap < 0 {
 			log.Fatalf("-scrubGap %v: want >= 0", o.scrubGap)
+		}
+		if o.maxWrites <= 0 {
+			log.Fatalf("-maxWrites %d: want > 0", o.maxWrites)
+		}
+		if o.maxReads <= 0 {
+			log.Fatalf("-maxReads %d: want > 0", o.maxReads)
+		}
+		if int64(o.writeBuf) < erasure.BlockSize {
+			log.Fatalf("-writeBuf %v: want >= %d", &o.writeBuf, erasure.BlockSize)
+		}
+		if o.maxWriteMem < o.writeBuf {
+			log.Fatalf("-maxWriteMem %v: want >= -writeBuf (%v)", &o.maxWriteMem, &o.writeBuf)
+		}
+		if o.maxDirty < o.writeBuf {
+			log.Fatalf("-maxDirty %v: want >= -writeBuf (%v)", &o.maxDirty, &o.writeBuf)
+		}
+		o.writeBuf = byteSize(int64(o.writeBuf) &^ 4095)
+		if o.maxWriteRate < 0 {
+			log.Fatalf("-maxWriteRate %v: want >= 0", &o.maxWriteRate)
+		}
+		if o.maxReadRate < 0 {
+			log.Fatalf("-maxReadRate %v: want >= 0", &o.maxReadRate)
 		}
 		if code, parent := supervise(c, o.port); parent {
 			os.Exit(code)
@@ -300,7 +397,7 @@ func runServe(c *commonOpts, o *serveOpts) {
 	sv := serve.New(serve.Config{
 		DB: d, Client: client,
 		DataShards: o.dataShards, ParityShards: o.parityShards, SmallFileSize: int64(o.smallFileSize),
-		SlowRead: o.slowRead, Token: o.token, TokenFor: o.tokenFor, Only: o.only, AllowInline: o.allowInline, NoRepair: o.noRepair,
+		SlowRead: o.slowRead, RepairRate: int64(o.repairRate), Token: o.token, TokenFor: o.tokenFor, Only: o.only, AllowInline: o.allowInline, NoRepair: o.noRepair,
 		Alive:  func() map[string]bool { return cluster.AliveStoreAddrs(ml) },
 		Serves: func() ([]string, string) { return cluster.RepairAddrs(ml), cluster.Addr(ml, o.port) },
 	})
@@ -324,6 +421,9 @@ func runStore(c *commonOpts, o *storeOpts) {
 	st, err := store.New(store.Config{
 		Dirs: o.dirs, MinFree: int64(o.minFreeSpace), Token: cluster.APIToken(c.secret),
 		DB: d, Client: client, ScrubPass: o.scrubPass, ScrubGap: o.scrubGap,
+		MaxWrites: o.maxWrites, MaxReads: o.maxReads,
+		WriteBuf: int64(o.writeBuf), MaxWriteMem: int64(o.maxWriteMem), MaxDirty: int64(o.maxDirty),
+		MaxWriteRate: int64(o.maxWriteRate), MaxReadRate: int64(o.maxReadRate),
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -334,6 +434,7 @@ func runStore(c *commonOpts, o *storeOpts) {
 	go st.Run(bg, cluster.Addr(ml, o.port))
 	metricsSrv := serveMetrics(c, st.Metrics)
 	listen(c, ln, st, ml, stopBg, metricsSrv)
+	st.Close()
 }
 
 func newClient(secret string) (*shard.Client, *cluster.RTT) {
