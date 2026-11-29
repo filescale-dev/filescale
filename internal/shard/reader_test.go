@@ -263,6 +263,85 @@ func TestNewReaderRejectsBadLayout(t *testing.T) {
 	}
 }
 
+func TestReaderBusy503FailoverAndRevive(t *testing.T) {
+	oldRetry := busyRetry
+	busyRetry = 20 * time.Millisecond
+	t.Cleanup(func() { busyRetry = oldRetry })
+
+	makeBusyEnv := func(busyCount map[int]int) ([]byte, *db.File, []string) {
+		size := 8 * erasure.BlockSize
+		data := make([]byte, size)
+		rand.NewChaCha8([32]byte{7}).Read(data)
+		l := erasure.Layout{Size: int64(size), Data: 8}
+		enc, err := erasure.New(8, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := l.BlockLen(0)
+		shards := make([][]byte, 12)
+		for k := range shards {
+			if k < 8 {
+				shards[k] = data[k*n : (k+1)*n]
+			} else {
+				shards[k] = make([]byte, n)
+			}
+		}
+		if err := enc.Encode(shards); err != nil {
+			t.Fatal(err)
+		}
+		streams := make([][]byte, 12)
+		rem := make([]atomic.Int64, 12)
+		for k, b := range shards {
+			streams[k] = binary.LittleEndian.AppendUint32(append([]byte(nil), b...), CRC(b))
+			rem[k].Store(int64(busyCount[k]))
+		}
+		srv := newServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			k, _ := strconv.Atoi(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+			if rem[k].Add(-1) >= 0 {
+				http.Error(w, "disk busy", http.StatusServiceUnavailable)
+				return
+			}
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(streams[k]))
+		}))
+		t.Cleanup(srv.Close)
+		f := &db.File{Size: int64(size), DataShards: 8, ParityShards: 4, Stores: make([]db.UUID, 12)}
+		addrs := make([]string, 12)
+		for k := range addrs {
+			addrs[k] = srv.Listener.Addr().String()
+		}
+		return data, f, addrs
+	}
+
+	// 1 busy store fails over immediately to parity
+	data, f, addrs := makeBusyEnv(map[int]int{0: 999})
+	l := erasure.Layout{Size: f.Size, Data: 8}
+	r := reader(t, f, addrs, 0, 0)
+	for k := range 8 {
+		if b, err := r.Block(0, k); err != nil || !bytes.Equal(b, want(data, l, 0, k)) {
+			t.Fatalf("failover shard %d: %v", k, err)
+		}
+	}
+	if r.Rebuilt != 1 {
+		t.Errorf("failover Rebuilt = %d, want 1", r.Rebuilt)
+	}
+
+	// 5 transiently busy stores (> parity) are revived instead of failing the read
+	data, f, addrs = makeBusyEnv(map[int]int{0: 1, 1: 1, 2: 1, 3: 1, 4: 1})
+	r = reader(t, f, addrs, 0, 0)
+	for k := range 8 {
+		if b, err := r.Block(0, k); err != nil || !bytes.Equal(b, want(data, l, 0, k)) {
+			t.Fatalf("revive shard %d: %v", k, err)
+		}
+	}
+
+	// 5 permanently 503 stores fail cleanly with ErrUnavailable instead of looping
+	_, f, addrs = makeBusyEnv(map[int]int{0: 999, 1: 999, 2: 999, 3: 999, 4: 999})
+	r = reader(t, f, addrs, 0, 0)
+	if _, err := r.Block(0, 0); err != ErrUnavailable {
+		t.Errorf("5 permanent 503s: %v, want ErrUnavailable", err)
+	}
+}
+
 func seq(n int) []int {
 	s := make([]int, n)
 	for i := range s {

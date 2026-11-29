@@ -63,6 +63,11 @@ func sequential(f *os.File) {
 	runtime.KeepAlive(f)
 }
 
+func randomAccess(f *os.File) {
+	_ = ignoringEINTR(func() error { return unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_RANDOM) })
+	runtime.KeepAlive(f)
+}
+
 func dontNeed(f *os.File) { dontNeedRange(f, 0, 0) }
 
 func dontNeedRange(f *os.File, off, n int64) {

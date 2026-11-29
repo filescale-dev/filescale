@@ -147,7 +147,7 @@ func bucketOffset(pass time.Duration, b int) time.Duration {
 // scrubDisk scrubs one disk's buckets from p.next on, see pace.
 func (s *Store) scrubDisk(ctx context.Context, d *disk, p pace, since time.Time) error {
 	buf := make([]byte, erasure.BlockSize+4)
-	br := bufio.NewReaderSize(nil, readBufSize)
+	br := bufio.NewReaderSize(nil, int(s.ReadBuf))
 	var failed int
 	var first error
 	for b := p.next; b < db.Buckets; b++ {
@@ -353,7 +353,7 @@ func (s *Store) scrubShard(ctx context.Context, d *disk, row db.Shard, buf []byt
 	if err != nil {
 		return 0, err
 	}
-	if st, err := file.Stat(); err == nil && st.Size() >= readBufSize {
+	if st, err := file.Stat(); err == nil && st.Size() >= s.ReadBuf {
 		sequential(file)
 	}
 	dr := &diskSeqReader{ctx: ctx, d: d, f: file}

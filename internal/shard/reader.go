@@ -20,7 +20,9 @@ var (
 	ErrUnavailable = errors.New("not enough shards left to read")
 	errCRC         = errors.New("bad CRC")
 	errStatus      = errors.New("store refused")
+	errBusy        = errors.New("store busy")
 	errStalled     = fmt.Errorf("store sent nothing for %v", Stall)
+	busyRetry      = 100 * time.Millisecond
 )
 
 var slotPool = sync.Pool{New: func() any { return make([]byte, erasure.BlockSize+4) }}
@@ -266,6 +268,30 @@ func (r *Reader) recv(k int) []byte {
 				r.bad[k] = true
 				return nil
 			}
+			if errors.Is(res.err, errBusy) {
+				if !r.patient {
+					log.Printf("file %s shard %d stripe %d on store %s: %v", r.f.ID, k, r.cur, r.f.Stores[k], res.err)
+					r.bad[k] = true
+					r.slowed[k] = true
+					return nil
+				}
+				if st.retried {
+					log.Printf("file %s shard %d stripe %d on store %s: %v", r.f.ID, k, r.cur, r.f.Stores[k], res.err)
+					r.bad[k] = true
+					return nil
+				}
+				t := time.NewTimer(busyRetry)
+				select {
+				case <-t.C:
+				case <-r.ctx.Done():
+					t.Stop()
+					r.bad[k] = true
+					return nil
+				}
+				since = time.Time{}
+				r.open(k).retried = true
+				continue
+			}
 			if errors.Is(res.err, errCRC) || errors.Is(res.err, errStatus) || st.retried {
 				log.Printf("file %s shard %d stripe %d on store %s: %v", r.f.ID, k, r.cur, r.f.Stores[k], res.err)
 				r.bad[k] = true
@@ -432,6 +458,9 @@ func (r *Reader) stream(ctx context.Context, st *stream, k int, first int64) err
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return fmt.Errorf("%w: %s %s", errBusy, r.addrs[k], resp.Status)
+	}
 	if resp.StatusCode != http.StatusPartialContent {
 		return fmt.Errorf("%w: %s %s", errStatus, r.addrs[k], resp.Status)
 	}

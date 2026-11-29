@@ -869,8 +869,12 @@ func TestConfigValidation(t *testing.T) {
 		{"negMaxReads", func(c *Config) { c.MaxReads = -1 }},
 		{"negWriteBuf", func(c *Config) { c.WriteBuf = -1 }},
 		{"smallWriteBuf", func(c *Config) { c.WriteBuf = 32 << 10 }},
+		{"negReadBuf", func(c *Config) { c.ReadBuf = -1 }},
+		{"smallReadBuf", func(c *Config) { c.ReadBuf = 32 << 10 }},
 		{"negMaxWriteMem", func(c *Config) { c.MaxWriteMem = -1 }},
 		{"memBelowBuf", func(c *Config) { c.WriteBuf = 256 << 10; c.MaxWriteMem = 128 << 10 }},
+		{"negMaxReadMem", func(c *Config) { c.MaxReadMem = -1 }},
+		{"readMemBelowBuf", func(c *Config) { c.ReadBuf = 256 << 10; c.MaxReadMem = 128 << 10 }},
 		{"negMaxDirty", func(c *Config) { c.MaxDirty = -1 }},
 		{"dirtyBelowBuf", func(c *Config) { c.WriteBuf = 256 << 10; c.MaxDirty = 128 << 10 }},
 		{"negMaxDirtyFiles", func(c *Config) { c.MaxDirtyFiles = -1 }},
@@ -1206,7 +1210,9 @@ func TestGetRangeAndLargeShard(t *testing.T) {
 		DB:          m,
 		Client:      shard.NewClient(token),
 		WriteBuf:    128 << 10,
+		ReadBuf:     128 << 10,
 		MaxWriteMem: 512 << 10,
+		MaxReadMem:  512 << 10,
 		MaxDirty:    256 << 10,
 	})
 	if err != nil {
@@ -1216,38 +1222,120 @@ func TestGetRangeAndLargeShard(t *testing.T) {
 	srv := newServer(t, s)
 	t.Cleanup(srv.Close)
 
+	d := s.list[0]
+	// small shard fits in one pre-read syscall; large shard spans multiple ReadBuf chunks
+	for _, rawLen := range []int{10 << 10, 400 << 10} {
+		fid := newID(t)
+		stream := blocks(random(rawLen))
+		u := shardURL(srv, d.id, fid, 0)
+		if code, b := do(t, "PUT", u, stream); code != http.StatusCreated {
+			t.Fatalf("size %d PUT: %d %s", rawLen, code, b)
+		}
+		if code, b := do(t, "HEAD", u, nil); code != http.StatusOK || len(b) != 0 {
+			t.Errorf("size %d HEAD: %d len=%d", rawLen, code, len(b))
+		}
+		n := len(stream)
+		cases := []struct {
+			hdr        string
+			code       int
+			start, end int
+		}{
+			{"", http.StatusOK, 0, n},
+			{"bytes=0-99", http.StatusPartialContent, 0, 100},
+			{"bytes=-50", http.StatusPartialContent, n - 50, n},
+		}
+		if n > 200000 {
+			cases = append(cases,
+				struct {
+					hdr        string
+					code       int
+					start, end int
+				}{"bytes=0-131071", http.StatusPartialContent, 0, 131072},
+				struct {
+					hdr        string
+					code       int
+					start, end int
+				}{"bytes=65540-131079", http.StatusPartialContent, 65540, 131080},
+				struct {
+					hdr        string
+					code       int
+					start, end int
+				}{"bytes=200000-", http.StatusPartialContent, 200000, n},
+			)
+		}
+		for _, tc := range cases {
+			var hdr []string
+			if tc.hdr != "" {
+				hdr = []string{"Range", tc.hdr}
+			}
+			code, got := do(t, "GET", u, nil, hdr...)
+			if code != tc.code || !bytes.Equal(got, stream[tc.start:tc.end]) {
+				t.Errorf("size %d Range %q: %d len=%d, want %d len=%d", rawLen, tc.hdr, code, len(got), tc.code, tc.end-tc.start)
+			}
+		}
+		if code, _ := do(t, "GET", u, nil, "Range", "bytes=99999999-"); code != http.StatusRequestedRangeNotSatisfiable {
+			t.Errorf("size %d out-of-range GET: %d, want 416", rawLen, code)
+		}
+	}
+	if got := metric(s.Metrics, "filescale_disk_read_buf_bytes"+diskLabels(d)); got != 0 {
+		t.Errorf("read_buf_bytes after GETs = %v, want 0", got)
+	}
+}
+
+func TestReadBufAdmissionBusy(t *testing.T) {
+	oldWait := readBusyWait
+	readBusyWait = 50 * time.Millisecond
+	t.Cleanup(func() { readBusyWait = oldWait })
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          m,
+		Client:      shard.NewClient(token),
+		ReadBuf:     128 << 10,
+		MaxReadMem:  128 << 10,
+		WriteBuf:    128 << 10,
+		MaxWriteMem: 256 << 10,
+		MaxDirty:    256 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
 	fid := newID(t)
-	stream := blocks(random(400 << 10))
-	u := shardURL(srv, s.IDs()[0], fid, 0)
+	stream := blocks(random(200 << 10))
+	u := shardURL(srv, d.id, fid, 0)
 	if code, b := do(t, "PUT", u, stream); code != http.StatusCreated {
 		t.Fatalf("PUT: %d %s", code, b)
 	}
-	if code, b := do(t, "HEAD", u, nil); code != http.StatusOK || len(b) != 0 {
-		t.Errorf("HEAD: %d len=%d", code, len(b))
+
+	// hold the full read budget to simulate saturated concurrent downloads
+	if !d.readBufs.acquire(context.Background(), 128<<10, time.Second) {
+		t.Fatal("acquire full read budget failed")
 	}
-	n := len(stream)
-	for _, tc := range []struct {
-		hdr        string
-		code       int
-		start, end int
-	}{
-		{"", http.StatusOK, 0, n},
-		{"bytes=0-99", http.StatusPartialContent, 0, 100},
-		{"bytes=65540-131079", http.StatusPartialContent, 65540, 131080},
-		{"bytes=200000-", http.StatusPartialContent, 200000, n},
-		{"bytes=-50", http.StatusPartialContent, n - 50, n},
-	} {
-		var hdr []string
-		if tc.hdr != "" {
-			hdr = []string{"Range", tc.hdr}
-		}
-		code, got := do(t, "GET", u, nil, hdr...)
-		if code != tc.code || !bytes.Equal(got, stream[tc.start:tc.end]) {
-			t.Errorf("Range %q: %d len=%d, want %d len=%d", tc.hdr, code, len(got), tc.code, tc.end-tc.start)
-		}
+	if code, _ := do(t, "GET", u, nil); code != http.StatusServiceUnavailable {
+		t.Errorf("GET while read budget full: %d, want 503", code)
 	}
-	if code, _ := do(t, "GET", u, nil, "Range", "bytes=99999999-"); code != http.StatusRequestedRangeNotSatisfiable {
-		t.Errorf("out-of-range GET: %d, want 416", code)
+	if got := metric(s.Metrics, "filescale_disk_read_busy_total"+diskLabels(d)); got != 1 {
+		t.Errorf("read_busy_total = %v, want 1", got)
+	}
+	// HEAD doesn't hold a read buffer and still succeeds
+	if code, _ := do(t, "HEAD", u, nil); code != http.StatusOK {
+		t.Errorf("HEAD while read budget full: %d, want 200", code)
+	}
+	d.readBufs.release(128 << 10)
+
+	if code, got := do(t, "GET", u, nil); code != http.StatusOK || !bytes.Equal(got, stream) {
+		t.Fatalf("GET after release: %d len=%d", code, len(got))
+	}
+	if got := metric(s.Metrics, "filescale_disk_read_buf_bytes"+diskLabels(d)); got != 0 {
+		t.Errorf("read_buf_bytes after GET = %v, want 0", got)
 	}
 }
 

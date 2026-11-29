@@ -27,30 +27,34 @@ const (
 	DefaultMaxWrites     = 1
 	DefaultMaxReads      = 4
 	DefaultWriteBuf      = 4 << 20
+	DefaultReadBuf       = 1 << 20
 	DefaultMaxWriteMem   = 64 << 20
+	DefaultMaxReadMem    = 64 << 20
 	DefaultMaxDirty      = 16 << 20
 	DefaultMaxDirtyFiles = 256
 )
 
-const (
-	readBufSize = 256 << 10
-	probeSize   = 4096
+const probeSize = 4096
+
+var (
+	busyWait     = time.Second
+	readBusyWait = 100 * time.Millisecond
 )
 
-var busyWait = time.Second
-
 type Config struct {
-	Dirs         []string
-	MinFree      int64 // percent of each disk kept for repairs
-	Token        string
-	DB           db.DB
-	Client       *shard.Client // fetches other shards when scrub finds a bad block
-	ScrubPass    time.Duration // paced scrub pass length; 0 = DefaultScrubPass
-	ScrubGap     time.Duration // pause between scrub passes
-	MaxWrites    int           // concurrent disk writers per dir; 0 = DefaultMaxWrites
-	MaxReads     int           // concurrent disk read syscalls per dir; 0 = DefaultMaxReads
-	WriteBuf     int64         // per-PUT write buffer bytes; 0 = DefaultWriteBuf
+	Dirs          []string
+	MinFree       int64 // percent of each disk kept for repairs
+	Token         string
+	DB            db.DB
+	Client        *shard.Client // fetches other shards when scrub finds a bad block
+	ScrubPass     time.Duration // paced scrub pass length; 0 = DefaultScrubPass
+	ScrubGap      time.Duration // pause between scrub passes
+	MaxWrites     int           // concurrent disk writers per dir; 0 = DefaultMaxWrites
+	MaxReads      int           // concurrent disk read syscalls per dir; 0 = DefaultMaxReads
+	WriteBuf      int64         // per-PUT write buffer bytes; 0 = DefaultWriteBuf
+	ReadBuf       int64         // per-GET read buffer bytes; 0 = DefaultReadBuf
 	MaxWriteMem   int64         // max PUT write buffer RAM per dir; 0 = DefaultMaxWriteMem
+	MaxReadMem    int64         // max GET read buffer RAM per dir; 0 = DefaultMaxReadMem
 	MaxDirty      int64         // max dirty writeback bytes per dir; 0 = DefaultMaxDirty
 	MaxDirtyFiles int           // max dirty writeback files per dir; 0 = DefaultMaxDirtyFiles
 	MaxWriteRate  int64         // per-dir disk write cap in bytes/s; 0 = unlimited
@@ -74,9 +78,11 @@ type disk struct {
 	inflight   atomic.Int64 // bytes of PUTs in progress
 	failed     atomic.Bool  // failed its last probe
 	busy       atomic.Int64 // PUTs rejected with 503 when write buffer budget was full
+	readBusy   atomic.Int64 // GETs rejected with 503 when read buffer budget was full
 	writeSem   chan struct{}
 	readSem    chan struct{}
 	bufs       *bufBudget
+	readBufs   *bufBudget
 	wb         *writeback
 	writeLimit *shard.RateLimiter
 	readLimit  *shard.RateLimiter
@@ -135,6 +141,25 @@ func New(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("maxDirty %d: want >= writeBuf (%d)", cfg.MaxDirty, cfg.WriteBuf)
 	}
 	cfg.WriteBuf &^= 4095
+	if cfg.ReadBuf < 0 {
+		return nil, fmt.Errorf("readBuf %d: want >= 0", cfg.ReadBuf)
+	}
+	if cfg.ReadBuf == 0 {
+		cfg.ReadBuf = DefaultReadBuf
+	}
+	if cfg.ReadBuf < erasure.BlockSize {
+		return nil, fmt.Errorf("readBuf %d: want >= %d", cfg.ReadBuf, erasure.BlockSize)
+	}
+	if cfg.MaxReadMem < 0 {
+		return nil, fmt.Errorf("maxReadMem %d: want >= 0", cfg.MaxReadMem)
+	}
+	if cfg.MaxReadMem == 0 {
+		cfg.MaxReadMem = max(DefaultMaxReadMem, cfg.ReadBuf)
+	}
+	if cfg.MaxReadMem < cfg.ReadBuf {
+		return nil, fmt.Errorf("maxReadMem %d: want >= readBuf (%d)", cfg.MaxReadMem, cfg.ReadBuf)
+	}
+	cfg.ReadBuf &^= 4095
 	if cfg.MaxDirtyFiles < 0 {
 		return nil, fmt.Errorf("maxDirtyFiles %d: want >= 0", cfg.MaxDirtyFiles)
 	}
@@ -164,7 +189,7 @@ func New(cfg Config) (*Store, error) {
 			return &b
 		}},
 		readPool: sync.Pool{New: func() any {
-			b := make([]byte, readBufSize)
+			b := make([]byte, cfg.ReadBuf)
 			return &b
 		}},
 	}
@@ -184,6 +209,7 @@ func New(cfg Config) (*Store, error) {
 			writeSem:   make(chan struct{}, cfg.MaxWrites),
 			readSem:    make(chan struct{}, cfg.MaxReads),
 			bufs:       newBufBudget(cfg.MaxWriteMem),
+			readBufs:   newBufBudget(cfg.MaxReadMem),
 			wb:         newWriteback(dir, cfg.MaxDirty, cfg.MaxDirtyFiles),
 			writeLimit: shard.NewRateLimiter(cfg.MaxWriteRate),
 			readLimit:  shard.NewRateLimiter(cfg.MaxReadRate),
@@ -582,37 +608,149 @@ func create(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o644)
 }
 
+func (s *Store) readCharge(n int64) int64 {
+	minCharge := min(s.MaxReadMem, max(int64(erasure.BlockSize), s.MaxReadMem/256))
+	return min(max(n, minCharge), s.ReadBuf)
+}
+
 func (s *Store) get(w http.ResponseWriter, r *http.Request) {
 	d, path, ok := s.target(w, r)
 	if !ok {
 		return
 	}
-	f, err := openNoAtime(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		http.NotFound(w, r)
+	rStart, rEndIncl, hasStart, hasEnd := parseRangeHint(r.Header.Get("Range"))
+	var charge int64
+	if r.Method != http.MethodHead {
+		est := s.ReadBuf
+		switch {
+		case hasStart && hasEnd:
+			if rEndIncl-rStart < est {
+				est = rEndIncl - rStart + 1
+			}
+		case !hasStart && hasEnd:
+			est = rEndIncl
+		}
+		charge = s.readCharge(est)
+		if !d.readBufs.acquire(r.Context(), charge, readBusyWait) {
+			if r.Context().Err() == nil {
+				d.readBusy.Add(1)
+				http.Error(w, "disk busy", http.StatusServiceUnavailable)
+			}
+			return
+		}
+		defer func() { d.readBufs.release(charge) }()
+	}
+
+	if err := acquireSem(r.Context(), d.readSem); err != nil {
 		return
 	}
+	f, err := openNoAtime(path)
 	if err != nil {
+		<-d.readSem
+		if errors.Is(err, fs.ErrNotExist) {
+			http.NotFound(w, r)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	var magic [len(shard.Magic)]byte
-	if err == nil {
-		if serr := acquireSem(r.Context(), d.readSem); serr != nil {
-			return
-		}
-		_, err = io.ReadFull(f, magic[:])
+	if err != nil {
 		<-d.readSem
-	}
-	if err != nil || string(magic[:]) != shard.Magic {
 		http.Error(w, fmt.Sprintf("not a shard file: %v", err), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
 	hdr := int64(len(shard.Magic))
+	if st.Size() < hdr {
+		<-d.readSem
+		http.Error(w, fmt.Sprintf("not a shard file: %v", io.ErrUnexpectedEOF), http.StatusInternalServerError)
+		return
+	}
 	size := st.Size() - hdr
+	rangeStart, rangeEnd := int64(0), size
+	switch {
+	case hasStart && hasEnd:
+		rangeStart = rStart
+		if size > 0 {
+			rangeEnd = min(rEndIncl, size-1) + 1
+		}
+	case hasStart:
+		rangeStart = rStart
+	case hasEnd:
+		rangeStart = max(0, size-rEndIncl)
+	}
+	if r.Method != http.MethodHead {
+		rem := max(int64(0), rangeEnd-rangeStart)
+		if actual := s.readCharge(rem); actual < charge {
+			d.readBufs.release(charge - actual)
+			charge = actual
+		}
+	}
+
+	var (
+		bp        *[]byte
+		buf       []byte
+		bufStart  int
+		bufN      int
+		totalRead int64
+		seqSet    bool
+		evictedTo = (hdr + 4095) &^ 4095
+	)
+	defer func() {
+		if bp != nil {
+			s.readPool.Put(bp)
+		}
+	}()
+
+	if r.Method != http.MethodHead && rangeStart == 0 && rangeEnd > 0 {
+		// single syscall: check magic and pre-read the first chunk with FADV_SEQUENTIAL already set
+		if rangeEnd >= s.ReadBuf {
+			sequential(f)
+			seqSet = true
+		}
+		initNeed := hdr + rangeEnd
+		if rangeEnd >= erasure.BlockSize {
+			bp = s.readPool.Get().(*[]byte)
+			buf = *bp
+		} else {
+			buf = make([]byte, initNeed)
+		}
+		want := int(min(int64(len(buf)), initNeed))
+		if want > 4096 && int64(want) < initNeed {
+			want &^= 4095
+		}
+		n, rerr := io.ReadAtLeast(f, buf[:want], int(hdr))
+		<-d.readSem
+		if rerr != nil || string(buf[:hdr]) != shard.Magic {
+			http.Error(w, fmt.Sprintf("not a shard file: %v", rerr), http.StatusInternalServerError)
+			return
+		}
+		if err := d.readLimit.Wait(r.Context(), int64(n)); err != nil {
+			return
+		}
+		bufStart = int(hdr)
+		bufN = n
+		totalRead = int64(n)
+		evictedTo = 0
+	} else {
+		if r.Method != http.MethodHead && rangeStart > 0 && rangeStart < size {
+			randomAccess(f) // avoid 128 KiB readahead at offset 0 before seeking to a mid-file range
+		}
+		var magic [len(shard.Magic)]byte
+		_, rerr := io.ReadFull(f, magic[:])
+		<-d.readSem
+		if rerr != nil || string(magic[:]) != shard.Magic {
+			http.Error(w, fmt.Sprintf("not a shard file: %v", rerr), http.StatusInternalServerError)
+			return
+		}
+		if r.Method != http.MethodHead && rangeStart < size && rangeEnd-rangeStart >= s.ReadBuf {
+			sequential(f)
+			seqSet = true
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
 	cr := &chunkReader{
 		SectionReader: io.NewSectionReader(f, hdr, size),
 		ctx:           r.Context(),
@@ -622,38 +760,54 @@ func (s *Store) get(w http.ResponseWriter, r *http.Request) {
 		pool:          &s.readPool,
 		hdr:           hdr,
 		size:          size,
-		end:           parseRangeEnd(r.Header.Get("Range"), size),
+		end:           rangeEnd,
+		readBuf:       s.ReadBuf,
 		evictAfter:    s.WriteBuf,
-		evictedTo:     (hdr + 4095) &^ 4095,
+		bp:            bp,
+		buf:           buf,
+		bufStart:      bufStart,
+		n:             bufN,
+		totalRead:     totalRead,
+		evictedTo:     evictedTo,
+		seqSet:        seqSet,
 	}
+	bp = nil
 	defer cr.close()
 	http.ServeContent(w, r, "", time.Time{}, cr)
 }
 
-func parseRangeEnd(h string, size int64) int64 {
-	if h == "" || size == 0 || strings.Contains(h, ",") {
-		return size
+func parseRangeHint(h string) (start, endIncl int64, hasStart, hasEnd bool) {
+	if h == "" || strings.Contains(h, ",") {
+		return 0, 0, false, false
 	}
 	spec, ok := strings.CutPrefix(h, "bytes=")
 	if !ok {
-		return size
+		return 0, 0, false, false
 	}
 	a, b, ok := strings.Cut(spec, "-")
 	if !ok {
-		return size
+		return 0, 0, false, false
 	}
 	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return size
+	if a == "" {
+		n, err := strconv.ParseInt(b, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, 0, false, false
+		}
+		return 0, n, false, true
 	}
-	if _, err := strconv.ParseInt(a, 10, 64); err != nil {
-		return size
+	s, err := strconv.ParseInt(a, 10, 64)
+	if err != nil || s < 0 {
+		return 0, 0, false, false
+	}
+	if b == "" {
+		return s, 0, true, false
 	}
 	e, err := strconv.ParseInt(b, 10, 64)
-	if err != nil || e < 0 {
-		return size
+	if err != nil || e < s {
+		return 0, 0, false, false
 	}
-	return min(e, size-1) + 1
+	return s, e, true, true
 }
 
 type chunkReader struct {
@@ -666,11 +820,14 @@ type chunkReader struct {
 	hdr        int64
 	size       int64
 	end        int64
+	readBuf    int64
 	evictAfter int64
 
 	bp        *[]byte
 	buf       []byte
-	pos, n    int
+	bufStart  int
+	bufOff    int64
+	n         int
 	off       int64
 	err       error
 	totalRead int64
@@ -680,11 +837,13 @@ type chunkReader struct {
 }
 
 func (cr *chunkReader) Seek(offset int64, whence int) (int64, error) {
-	cr.pos, cr.n, cr.err = 0, 0, nil
 	newOff, err := cr.SectionReader.Seek(offset, whence)
 	if err == nil {
 		cr.off = newOff
-		cr.evictedTo = (cr.hdr + newOff + 4095) &^ 4095
+		cr.err = nil
+		if cr.totalRead == 0 {
+			cr.evictedTo = (cr.hdr + newOff + 4095) &^ 4095
+		}
 	}
 	return newOff, err
 }
@@ -694,11 +853,11 @@ func (cr *chunkReader) Read(p []byte) (int, error) {
 		cr.rc.SetWriteDeadline(now.Add(shard.Stall))
 		cr.last = now
 	}
-	if cr.pos < cr.n {
-		copied := copy(p, cr.buf[cr.pos:cr.n])
-		cr.pos += copied
+	if cr.n > cr.bufStart && cr.off >= cr.bufOff && cr.off < cr.bufOff+int64(cr.n-cr.bufStart) {
+		idx := cr.bufStart + int(cr.off-cr.bufOff)
+		copied := copy(p, cr.buf[idx:cr.n])
 		cr.off += int64(copied)
-		if cr.pos == cr.n && cr.err != nil {
+		if idx+copied == cr.n && cr.err != nil {
 			err := cr.err
 			cr.err = nil
 			return copied, err
@@ -732,9 +891,12 @@ func (cr *chunkReader) Read(p []byte) (int, error) {
 			want = aligned
 		}
 	}
-	if !cr.seqSet && cr.totalRead >= readBufSize {
+	if !cr.seqSet && rem >= cr.readBuf {
 		sequential(cr.f)
 		cr.seqSet = true
+	}
+	if _, err := cr.SectionReader.Seek(cr.off, io.SeekStart); err != nil {
+		return 0, err
 	}
 	if err := acquireSem(cr.ctx, cr.d.readSem); err != nil {
 		return 0, err
@@ -752,9 +914,10 @@ func (cr *chunkReader) Read(p []byte) (int, error) {
 				cr.evictedTo = alignedEnd
 			}
 		}
-		copied := copy(p, cr.buf[:n])
-		cr.pos = copied
+		cr.bufStart = 0
+		cr.bufOff = cr.off
 		cr.n = n
+		copied := copy(p, cr.buf[:n])
 		cr.off += int64(copied)
 		if copied < n {
 			if err != nil && err != io.EOF {
@@ -768,6 +931,9 @@ func (cr *chunkReader) Read(p []byte) (int, error) {
 }
 
 func (cr *chunkReader) close() {
+	if cr.totalRead > cr.evictAfter && cr.off >= cr.size {
+		dontNeedRange(cr.f, cr.evictedTo, 0)
+	}
 	if cr.bp != nil {
 		cr.pool.Put(cr.bp)
 		cr.bp = nil
