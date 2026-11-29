@@ -11,8 +11,6 @@ import (
 
 var wbIdle = 250 * time.Millisecond
 
-const wbFlushBatch = 32
-
 func acquireSem(ctx context.Context, sem chan struct{}) error {
 	if sem == nil {
 		return nil
@@ -138,6 +136,7 @@ type writeback struct {
 	dir      string
 	maxBytes int64
 	maxFiles int
+	maxFlush int
 	flushFn  func(wbItem) // defaults to flushOne; overridable in tests
 
 	flushMu   sync.Mutex
@@ -152,8 +151,11 @@ type writeback struct {
 	dirtyFiles atomic.Int64
 }
 
-func newWriteback(dir string, maxBytes int64, maxFiles int) *writeback {
-	w := &writeback{dir: dir, maxBytes: maxBytes, maxFiles: maxFiles}
+func newWriteback(dir string, maxBytes int64, maxFiles, maxFlush int) *writeback {
+	if maxFlush <= 0 {
+		maxFlush = DefaultMaxFlush
+	}
+	w := &writeback{dir: dir, maxBytes: maxBytes, maxFiles: maxFiles, maxFlush: maxFlush}
 	w.flushFn = w.flushOne
 	return w
 }
@@ -214,7 +216,7 @@ func (w *writeback) flushWhile(batchSmall bool, need func(count int, bytes int64
 		var batch []wbItem
 		var batchBytes int64
 		remCount, remBytes := w.count, w.bytes
-		for len(w.queue) > 0 && len(batch) < wbFlushBatch {
+		for len(w.queue) > 0 && len(batch) < w.maxFlush {
 			next := w.queue[0]
 			if len(batch) > 0 && !need(remCount, remBytes) {
 				// batch small files together so SATA NCQ / filesystem elevator sorts them concurrently

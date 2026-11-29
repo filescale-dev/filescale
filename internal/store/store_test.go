@@ -867,6 +867,8 @@ func TestConfigValidation(t *testing.T) {
 	}{
 		{"negMaxWrites", func(c *Config) { c.MaxWrites = -1 }},
 		{"negMaxReads", func(c *Config) { c.MaxReads = -1 }},
+		{"negMaxFlush", func(c *Config) { c.MaxFlush = -1 }},
+		{"negCleanupPass", func(c *Config) { c.CleanupPass = -time.Second }},
 		{"negWriteBuf", func(c *Config) { c.WriteBuf = -1 }},
 		{"smallWriteBuf", func(c *Config) { c.WriteBuf = 32 << 10 }},
 		{"negReadBuf", func(c *Config) { c.ReadBuf = -1 }},
@@ -880,6 +882,8 @@ func TestConfigValidation(t *testing.T) {
 		{"negMaxDirtyFiles", func(c *Config) { c.MaxDirtyFiles = -1 }},
 		{"negWriteRate", func(c *Config) { c.MaxWriteRate = -1 }},
 		{"negReadRate", func(c *Config) { c.MaxReadRate = -1 }},
+		{"negWriteOps", func(c *Config) { c.MaxWriteOps = -1 }},
+		{"negReadOps", func(c *Config) { c.MaxReadOps = -1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base()
@@ -1250,12 +1254,22 @@ func TestGetRangeAndLargeShard(t *testing.T) {
 					hdr        string
 					code       int
 					start, end int
+				}{"bytes=100-100", http.StatusPartialContent, 100, 101},
+				struct {
+					hdr        string
+					code       int
+					start, end int
 				}{"bytes=0-131071", http.StatusPartialContent, 0, 131072},
 				struct {
 					hdr        string
 					code       int
 					start, end int
 				}{"bytes=65540-131079", http.StatusPartialContent, 65540, 131080},
+				struct {
+					hdr        string
+					code       int
+					start, end int
+				}{"bytes=65540-350000", http.StatusPartialContent, 65540, 350001},
 				struct {
 					hdr        string
 					code       int
@@ -1344,7 +1358,7 @@ func TestWritebackParallelBatch(t *testing.T) {
 	wbIdle = 10 * time.Second
 	t.Cleanup(func() { wbIdle = oldIdle })
 
-	wb := newWriteback(t.TempDir(), 4<<20, 10)
+	wb := newWriteback(t.TempDir(), 4<<20, 10, DefaultMaxFlush)
 	var active, peak, flushed atomic.Int64
 	ready := make(chan struct{})
 	wb.flushFn = func(item wbItem) {
@@ -1387,6 +1401,30 @@ func TestWritebackParallelBatch(t *testing.T) {
 	}
 	if got := wb.dirtyFiles.Load(); got > 10 || got == 10 {
 		t.Errorf("dirtyFiles after batch = %d, want < 10 (batch headroom)", got)
+	}
+
+	// maxFlush=1 must strictly serialize flushFn calls even when maxDirtyFiles > 1
+	wb1 := newWriteback(t.TempDir(), 4<<20, 4, 1)
+	var act1, peak1, flushed1 atomic.Int64
+	wb1.flushFn = func(item wbItem) {
+		cur := act1.Add(1)
+		for {
+			old := peak1.Load()
+			if cur <= old || peak1.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		act1.Add(-1)
+		flushed1.Add(1)
+	}
+	t.Cleanup(wb1.drain)
+	for range 6 {
+		wb1.add(nil, 0, 16<<10)
+	}
+	wb1.drain()
+	if peak1.Load() != 1 || flushed1.Load() != 6 {
+		t.Errorf("maxFlush=1: peak=%d flushed=%d, want peak=1 flushed=6", peak1.Load(), flushed1.Load())
 	}
 }
 
@@ -1522,5 +1560,243 @@ func TestWriteShardMultiByteAwareDrain(t *testing.T) {
 	}
 	if got := flushed.Load(); got == 0 || got >= 12 {
 		t.Errorf("byte-aware drain flushed %d of 12 small files, want partial drain (1..11)", got)
+	}
+}
+
+func TestEvictReads(t *testing.T) {
+	orig := fadviseDontNeed
+	t.Cleanup(func() { fadviseDontNeed = orig })
+
+	type evictCall struct{ off, n int64 }
+	var mu sync.Mutex
+	var calls []evictCall
+	fadviseDontNeed = func(f *os.File, off, n int64) {
+		mu.Lock()
+		calls = append(calls, evictCall{off, n})
+		mu.Unlock()
+		orig(f, off, n)
+	}
+	reset := func() {
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+	}
+	got := func() []evictCall {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          m,
+		Client:      shard.NewClient(token),
+		WriteBuf:    256 << 10,
+		ReadBuf:     128 << 10,
+		MaxWriteMem: 512 << 10,
+		MaxReadMem:  512 << 10,
+		MaxDirty:    512 << 10,
+		EvictReads:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	fid := newID(t)
+	stream := blocks(random(200 << 10))
+	u := shardURL(srv, d.id, fid, 0)
+	if code, b := do(t, "PUT", u, stream); code != http.StatusCreated {
+		t.Fatalf("PUT: %d %s", code, b)
+	}
+	s.Close() // drain writeback before recording read evictions
+
+	// coalesced offset-0 GET must trigger dontNeed(f) (0, 0) on close
+	reset()
+	if code, body := do(t, "GET", u, nil, "Range", "bytes=0-4095"); code != http.StatusPartialContent || !bytes.Equal(body, stream[:4096]) {
+		t.Fatalf("offset-0 GET 206: %d len=%d", code, len(body))
+	}
+	if !slices.Contains(got(), evictCall{0, 0}) {
+		t.Errorf("offset-0 GET with EvictReads=true did not call dontNeed(0,0): %v", got())
+	}
+
+	// mid-file partial GET 206 must also trigger dontNeed(f) (0, 0) on close
+	reset()
+	if code, body := do(t, "GET", u, nil, "Range", "bytes=10000-19999"); code != http.StatusPartialContent || !bytes.Equal(body, stream[10000:20000]) {
+		t.Fatalf("mid-file GET 206: %d len=%d", code, len(body))
+	}
+	if !slices.Contains(got(), evictCall{0, 0}) {
+		t.Errorf("mid-file GET 206 with EvictReads=true did not call dontNeed(0,0): %v", got())
+	}
+
+	// EvictReads=false: partial GET > WriteBuf still evicts on close without reaching EOF
+	s2, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          db.NewMem(),
+		Client:      shard.NewClient(token),
+		WriteBuf:    128 << 10,
+		ReadBuf:     128 << 10,
+		MaxWriteMem: 512 << 10,
+		MaxReadMem:  512 << 10,
+		MaxDirty:    256 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s2.Close)
+	srv2 := newServer(t, s2)
+	t.Cleanup(srv2.Close)
+	d2 := s2.list[0]
+	fid2 := newID(t)
+	big := blocks(random(400 << 10))
+	u2 := shardURL(srv2, d2.id, fid2, 0)
+	if code, b := do(t, "PUT", u2, big); code != http.StatusCreated {
+		t.Fatalf("PUT big: %d %s", code, b)
+	}
+	s2.Close()
+
+	reset()
+	if code, body := do(t, "GET", u2, nil, "Range", "bytes=0-199999"); code != http.StatusPartialContent || !bytes.Equal(body, big[:200000]) {
+		t.Fatalf("partial > WriteBuf GET: %d len=%d", code, len(body))
+	}
+	if len(got()) == 0 {
+		t.Error("partial GET > WriteBuf with EvictReads=false did not evict")
+	}
+}
+
+func TestMidFileGetSkipsOffset0Magic(t *testing.T) {
+	s, srv, _ := newStore(t, 5)
+	d := s.list[0]
+	fid := newID(t)
+	stream := blocks(random(200 << 10))
+	u := shardURL(srv, d.id, fid, 0)
+	if code, b := do(t, "PUT", u, stream); code != http.StatusCreated {
+		t.Fatalf("PUT: %d %s", code, b)
+	}
+	s.Close()
+
+	// corrupt only the 5-byte magic at offset 0; payload bytes remain intact
+	p := d.path(fid, 0)
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("XXXXX"), 0); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// offset-0 GET and HEAD still verify magic and return 500
+	if code, _ := do(t, "GET", u, nil); code != http.StatusInternalServerError {
+		t.Errorf("offset-0 GET on corrupt magic: %d, want 500", code)
+	}
+	if code, _ := do(t, "HEAD", u, nil); code != http.StatusInternalServerError {
+		t.Errorf("HEAD on corrupt magic: %d, want 500", code)
+	}
+	// mid-file Range GETs skip offset-0 magic and return exact bytes in a single seek
+	for _, tc := range []struct {
+		hdr        string
+		start, end int
+	}{
+		{"bytes=10-10", 10, 11},
+		{"bytes=10-99", 10, 100},
+		{"bytes=65540-131079", 65540, 131080},
+		{"bytes=-50", len(stream) - 50, len(stream)},
+	} {
+		code, body := do(t, "GET", u, nil, "Range", tc.hdr)
+		if code != http.StatusPartialContent || !bytes.Equal(body, stream[tc.start:tc.end]) {
+			t.Errorf("mid-file %q: %d len=%d, want 206 len=%d", tc.hdr, code, len(body), tc.end-tc.start)
+		}
+	}
+	if code, _ := do(t, "GET", u, nil, "Range", "bytes=99999999-"); code != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("out-of-range GET: %d, want 416", code)
+	}
+}
+
+func TestWriteOpsFast503(t *testing.T) {
+	oldWait := busyWait
+	busyWait = 50 * time.Millisecond
+	t.Cleanup(func() { busyWait = oldWait })
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          m,
+		Client:      shard.NewClient(token),
+		MaxWriteOps: 1, // 1s per op; second PUT projects ~1s > 50ms busyWait
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	stream := blocks(random(1024))
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), stream); code != http.StatusCreated {
+		t.Fatalf("first PUT: %d %s", code, b)
+	}
+	// second PUT exceeds busyWait and is rejected with 503 before 100 Continue
+	if code := expectPut(t, shardURL(srv, d.id, newID(t), 0), int64(len(stream)), "Authorization", "Bearer "+token); code != http.StatusServiceUnavailable {
+		t.Errorf("burst PUT under MaxWriteOps=1: %d, want 503", code)
+	}
+	if got := metric(s.Metrics, "filescale_disk_busy_total"+diskLabels(d)); got != 1 {
+		t.Errorf("disk_busy_total = %v, want 1", got)
+	}
+}
+
+func TestDisableBackgroundLoops(t *testing.T) {
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:           []string{t.TempDir()},
+		MinFree:        5,
+		Token:          token,
+		DB:             m,
+		Client:         shard.NewClient(token),
+		DisableScrub:   true,
+		DisableCleanup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	d := s.list[0]
+	old := time.Now().Add(-25 * time.Hour)
+	orphan := writeShardFile(t, d, newID(t), 0, old)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		s.Run(ctx, "10.0.0.1:8081")
+		close(done)
+	}()
+	waitFor(t, "heartbeat with background scans disabled", func() bool {
+		stores, _ := m.Stores(context.Background())
+		return len(stores) == 1
+	})
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+
+	if !exists(orphan) {
+		t.Error("DisableCleanup removed orphan shard")
+	}
+	if got := metric(s.Metrics, "filescale_scrub_last_pass_timestamp_seconds"+diskLabels(d)); got != 0 {
+		t.Errorf("scrub ran while disabled: %v", got)
+	}
+	if got := metric(s.Metrics, "filescale_cleanup_last_pass_timestamp_seconds"+diskLabels(d)); got != 0 {
+		t.Errorf("cleanup ran while disabled: %v", got)
 	}
 }

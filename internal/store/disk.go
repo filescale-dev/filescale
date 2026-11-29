@@ -68,12 +68,14 @@ func randomAccess(f *os.File) {
 	runtime.KeepAlive(f)
 }
 
-func dontNeed(f *os.File) { dontNeedRange(f, 0, 0) }
-
-func dontNeedRange(f *os.File, off, n int64) {
+var fadviseDontNeed = func(f *os.File, off, n int64) {
 	_ = ignoringEINTR(func() error { return unix.Fadvise(int(f.Fd()), off, n, unix.FADV_DONTNEED) })
 	runtime.KeepAlive(f)
 }
+
+func dontNeed(f *os.File) { dontNeedRange(f, 0, 0) }
+
+func dontNeedRange(f *os.File, off, n int64) { fadviseDontNeed(f, off, n) }
 
 func syncFileRangeWrite(f *os.File, off, n int64) {
 	if n <= 0 {

@@ -54,7 +54,15 @@ func (s *Store) cleanDisk(ctx context.Context, d *disk, pass time.Duration) erro
 				continue
 			}
 			path := filepath.Join(dir, name)
-			if st, err := os.Stat(path); err == nil && time.Since(st.ModTime()) > young {
+			if err := d.readOps.Wait(ctx, 1); err != nil {
+				return err
+			}
+			if err := acquireSem(ctx, d.readSem); err != nil {
+				return err
+			}
+			st, err := os.Stat(path)
+			<-d.readSem
+			if err == nil && time.Since(st.ModTime()) > young {
 				gone = append(gone, path)
 			}
 		}
@@ -78,6 +86,9 @@ func (s *Store) cleanDisk(ctx context.Context, d *disk, pass time.Duration) erro
 				continue
 			}
 			log.Printf("cleanup: removing %s", path)
+			if err := d.writeOps.Wait(ctx, 1); err != nil {
+				return err
+			}
 			if err := acquireSem(ctx, d.writeSem); err != nil {
 				return err
 			}
@@ -101,10 +112,11 @@ func (s *Store) cleanDisk(ctx context.Context, d *disk, pass time.Duration) erro
 	return err
 }
 
-// Default scrub pacing: a 28-day pass with a 24h pause between passes.
+// Default scrub and cleanup pacing.
 const (
-	DefaultScrubPass = 28 * 24 * time.Hour
-	DefaultScrubGap  = 24 * time.Hour
+	DefaultScrubPass   = 28 * 24 * time.Hour
+	DefaultScrubGap    = 24 * time.Hour
+	DefaultCleanupPass = 24 * time.Hour
 )
 
 // Scrub goes through every index row of this store's disks: rebuilds bad blocks, and
@@ -279,6 +291,9 @@ type diskSeqReader struct {
 }
 
 func (r *diskSeqReader) Read(p []byte) (int, error) {
+	if err := r.d.readOps.Wait(r.ctx, 1); err != nil {
+		return 0, err
+	}
 	if err := acquireSem(r.ctx, r.d.readSem); err != nil {
 		return 0, err
 	}
@@ -340,7 +355,18 @@ func (s *Store) scrubShard(ctx context.Context, d *disk, row db.Shard, buf []byt
 	path := d.path(row.FileID, k)
 	l := erasure.Layout{Size: f.Size, Data: f.DataShards}
 	hdr := int64(len(shard.Magic))
+	if err := d.readOps.Wait(ctx, 1); err != nil {
+		return 0, err
+	}
+	if err := acquireSem(ctx, d.readSem); err != nil {
+		return 0, err
+	}
 	file, err := openNoAtime(path)
+	var st fs.FileInfo
+	if err == nil {
+		st, _ = file.Stat()
+	}
+	<-d.readSem
 	if errors.Is(err, fs.ErrNotExist) {
 		log.Printf("scrub: %s is missing, rebuilding it", path)
 		d.missing.Add(1)
@@ -353,7 +379,7 @@ func (s *Store) scrubShard(ctx context.Context, d *disk, row db.Shard, buf []byt
 	if err != nil {
 		return 0, err
 	}
-	if st, err := file.Stat(); err == nil && st.Size() >= s.ReadBuf {
+	if st != nil && st.Size() >= 2*s.ReadBuf {
 		sequential(file)
 	}
 	dr := &diskSeqReader{ctx: ctx, d: d, f: file}
@@ -534,6 +560,9 @@ func (s *Store) rebuildBlocks(ctx context.Context, d *disk, file *os.File, f *db
 		if buffered == 0 {
 			return nil
 		}
+		if err := d.writeOps.Wait(ctx, 1); err != nil {
+			return err
+		}
 		if err := acquireSem(ctx, d.writeSem); err != nil {
 			return err
 		}
@@ -583,10 +612,22 @@ func readDirNoAtime(dir string) ([]os.DirEntry, error) {
 	return entries, nil
 }
 
+func (d *disk) readDir(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	if err := d.readOps.Wait(ctx, 1); err != nil {
+		return nil, err
+	}
+	if err := acquireSem(ctx, d.readSem); err != nil {
+		return nil, err
+	}
+	entries, err := readDirNoAtime(dir)
+	<-d.readSem
+	return entries, err
+}
+
 // walk calls fn for every prefix dir that holds files, pacing every leaf dir over pass.
 func (d *disk) walk(ctx context.Context, pass time.Duration, fn func(bucket int, dir string, names []string) error) error {
 	start := time.Now()
-	tops, err := readDirNoAtime(d.dir)
+	tops, err := d.readDir(ctx, d.dir)
 	if err != nil {
 		return err
 	}
@@ -595,7 +636,7 @@ func (d *disk) walk(ctx context.Context, pass time.Duration, fn func(bucket int,
 		if !ok || !a.IsDir() {
 			continue
 		}
-		subs, err := readDirNoAtime(filepath.Join(d.dir, a.Name()))
+		subs, err := d.readDir(ctx, filepath.Join(d.dir, a.Name()))
 		if err != nil {
 			return err
 		}
@@ -612,12 +653,19 @@ func (d *disk) walk(ctx context.Context, pass time.Duration, fn func(bucket int,
 				return err
 			}
 			dir := filepath.Join(d.dir, a.Name(), b.Name())
-			lf, err := openDirNoAtime(dir)
-			if err != nil {
+			if err := d.readOps.Wait(ctx, 1); err != nil {
 				return err
 			}
-			names, err := lf.Readdirnames(-1)
-			lf.Close()
+			if err := acquireSem(ctx, d.readSem); err != nil {
+				return err
+			}
+			lf, err := openDirNoAtime(dir)
+			var names []string
+			if err == nil {
+				names, err = lf.Readdirnames(-1)
+				lf.Close()
+			}
+			<-d.readSem
 			if err != nil {
 				return err
 			}

@@ -62,8 +62,10 @@ type storeOpts struct {
 	minFreeSpace  int
 	scrubPass     time.Duration
 	scrubGap      time.Duration
+	cleanupPass   time.Duration
 	maxWrites     int
 	maxReads      int
+	maxFlush      int
 	writeBuf      byteSize
 	readBuf       byteSize
 	maxWriteMem   byteSize
@@ -72,6 +74,9 @@ type storeOpts struct {
 	maxDirtyFiles int
 	maxWriteRate  byteSize
 	maxReadRate   byteSize
+	maxWriteOps   int
+	maxReadOps    int
+	evictReads    bool
 }
 
 func commonFlags(fs *flag.FlagSet) *commonOpts {
@@ -118,10 +123,12 @@ func storeFlags(fs *flag.FlagSet) *storeOpts {
 	fs.IntVar(&o.port, "port", 8081, "HTTP port for shard traffic")
 	listVar(fs, &o.dirs, "dir", "comma-separated directories to keep shards in, one store_id each (default ./data)")
 	fs.IntVar(&o.minFreeSpace, "minFreeSpace", 5, "percent of each disk kept free: below it new upload shards are refused, repairs may use it")
-	fs.DurationVar(&o.scrubPass, "scrubPass", store.DefaultScrubPass, "how long a paced scrub pass takes")
+	fs.DurationVar(&o.scrubPass, "scrubPass", store.DefaultScrubPass, "how long a paced scrub pass takes (0 = disable background scrub)")
 	fs.DurationVar(&o.scrubGap, "scrubGap", store.DefaultScrubGap, "pause between scrub passes")
+	fs.DurationVar(&o.cleanupPass, "cleanupPass", store.DefaultCleanupPass, "how long a paced cleanup pass takes (0 = disable background cleanup)")
 	fs.IntVar(&o.maxWrites, "maxWrites", store.DefaultMaxWrites, "max concurrent disk writers per -dir")
 	fs.IntVar(&o.maxReads, "maxReads", store.DefaultMaxReads, "max concurrent disk read syscalls per -dir")
+	fs.IntVar(&o.maxFlush, "maxFlush", store.DefaultMaxFlush, "max concurrent writeback flush waits per -dir")
 	fs.Var(&o.writeBuf, "writeBuf", "per-PUT userspace write buffer size (e.g. 4M, >= 64KiB)")
 	fs.Var(&o.readBuf, "readBuf", "per-GET read buffer size (e.g. 1M, >= 64KiB)")
 	fs.Var(&o.maxWriteMem, "maxWriteMem", "max PUT write buffer memory per -dir (e.g. 64M, >= -writeBuf)")
@@ -130,6 +137,9 @@ func storeFlags(fs *flag.FlagSet) *storeOpts {
 	fs.IntVar(&o.maxDirtyFiles, "maxDirtyFiles", store.DefaultMaxDirtyFiles, "max dirty shard files in kernel writeback per -dir")
 	fs.Var(&o.maxWriteRate, "maxWriteRate", "optional per-dir disk write cap in bytes/s (e.g. 20M, 0 = unlimited)")
 	fs.Var(&o.maxReadRate, "maxReadRate", "optional per-dir disk read cap in bytes/s (e.g. 30M, 0 = unlimited)")
+	fs.IntVar(&o.maxWriteOps, "maxWriteOps", 0, "optional per-dir disk write cap in ops/s (0 = unlimited)")
+	fs.IntVar(&o.maxReadOps, "maxReadOps", 0, "optional per-dir disk read cap in ops/s (0 = unlimited)")
+	fs.BoolVar(&o.evictReads, "evictReads", false, "evict read shard pages from page cache via FADV_DONTNEED")
 	return o
 }
 
@@ -274,17 +284,23 @@ func main() {
 		if o.minFreeSpace < 0 || o.minFreeSpace > 100 {
 			log.Fatalf("-minFreeSpace %d: want 0-100", o.minFreeSpace)
 		}
-		if o.scrubPass <= 0 {
-			log.Fatalf("-scrubPass %v: want > 0", o.scrubPass)
+		if o.scrubPass < 0 {
+			log.Fatalf("-scrubPass %v: want >= 0", o.scrubPass)
 		}
 		if o.scrubGap < 0 {
 			log.Fatalf("-scrubGap %v: want >= 0", o.scrubGap)
+		}
+		if o.cleanupPass < 0 {
+			log.Fatalf("-cleanupPass %v: want >= 0", o.cleanupPass)
 		}
 		if o.maxWrites <= 0 {
 			log.Fatalf("-maxWrites %d: want > 0", o.maxWrites)
 		}
 		if o.maxReads <= 0 {
 			log.Fatalf("-maxReads %d: want > 0", o.maxReads)
+		}
+		if o.maxFlush <= 0 {
+			log.Fatalf("-maxFlush %d: want > 0", o.maxFlush)
 		}
 		if int64(o.writeBuf) < erasure.BlockSize {
 			log.Fatalf("-writeBuf %v: want >= %d", &o.writeBuf, erasure.BlockSize)
@@ -311,6 +327,12 @@ func main() {
 		}
 		if o.maxReadRate < 0 {
 			log.Fatalf("-maxReadRate %v: want >= 0", &o.maxReadRate)
+		}
+		if o.maxWriteOps < 0 {
+			log.Fatalf("-maxWriteOps %d: want >= 0", o.maxWriteOps)
+		}
+		if o.maxReadOps < 0 {
+			log.Fatalf("-maxReadOps %d: want >= 0", o.maxReadOps)
 		}
 		if code, parent := supervise(c, o.port); parent {
 			os.Exit(code)
@@ -438,12 +460,16 @@ func runStore(c *commonOpts, o *storeOpts) {
 	client, rtt := newClient(c.secret)
 	st, err := store.New(store.Config{
 		Dirs: o.dirs, MinFree: int64(o.minFreeSpace), Token: cluster.APIToken(c.secret),
-		DB: d, Client: client, ScrubPass: o.scrubPass, ScrubGap: o.scrubGap,
-		MaxWrites: o.maxWrites, MaxReads: o.maxReads,
+		DB: d, Client: client,
+		ScrubPass: o.scrubPass, DisableScrub: o.scrubPass == 0, ScrubGap: o.scrubGap,
+		CleanupPass: o.cleanupPass, DisableCleanup: o.cleanupPass == 0,
+		MaxWrites: o.maxWrites, MaxReads: o.maxReads, MaxFlush: o.maxFlush,
 		WriteBuf: int64(o.writeBuf), ReadBuf: int64(o.readBuf),
 		MaxWriteMem: int64(o.maxWriteMem), MaxReadMem: int64(o.maxReadMem),
 		MaxDirty: int64(o.maxDirty), MaxDirtyFiles: o.maxDirtyFiles,
 		MaxWriteRate: int64(o.maxWriteRate), MaxReadRate: int64(o.maxReadRate),
+		MaxWriteOps: o.maxWriteOps, MaxReadOps: o.maxReadOps,
+		EvictReads: o.evictReads,
 	})
 	if err != nil {
 		log.Fatal(err)

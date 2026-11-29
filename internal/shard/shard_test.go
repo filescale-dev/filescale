@@ -112,3 +112,38 @@ func TestRateLimiter(t *testing.T) {
 		t.Errorf("after cancelled wait refund, took %v", took)
 	}
 }
+
+func TestRateLimiterTryWait(t *testing.T) {
+	var nilRL *RateLimiter
+	if ok, err := nilRL.TryWait(context.Background(), 1, 0); !ok || err != nil {
+		t.Fatalf("nil TryWait = (%v, %v)", ok, err)
+	}
+	rl := NewRateLimiter(5) // 200ms per op
+	// first op is immediate and schedules next at +200ms
+	if ok, err := rl.TryWait(context.Background(), 1, 100*time.Millisecond); !ok || err != nil {
+		t.Fatalf("first TryWait = (%v, %v)", ok, err)
+	}
+	// projected wait (~200ms) > maxWait (50ms): must reject immediately without advancing next
+	start := time.Now()
+	if ok, err := rl.TryWait(context.Background(), 1, 50*time.Millisecond); ok || err != nil {
+		t.Fatalf("over-budget TryWait = (%v, %v), want (false, nil)", ok, err)
+	}
+	if took := time.Since(start); took > 30*time.Millisecond {
+		t.Errorf("rejected TryWait blocked for %v", took)
+	}
+	// burst of rejected calls must not push next forward
+	for range 10 {
+		if ok, err := rl.TryWait(context.Background(), 1, 50*time.Millisecond); ok || err != nil {
+			t.Fatalf("repeat rejected TryWait = (%v, %v)", ok, err)
+		}
+	}
+	// after original 200ms window passes, TryWait succeeds immediately
+	time.Sleep(220 * time.Millisecond)
+	s2 := time.Now()
+	if ok, err := rl.TryWait(context.Background(), 1, 50*time.Millisecond); !ok || err != nil {
+		t.Fatalf("post-window TryWait = (%v, %v), want (true, nil)", ok, err)
+	}
+	if took := time.Since(s2); took > 30*time.Millisecond {
+		t.Errorf("rejected calls advanced next: waited %v", took)
+	}
+}

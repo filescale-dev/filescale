@@ -109,10 +109,12 @@ Run `filescale <command> -h` to see all flags.
 | `-port` | 8081 | shard traffic port |
 | `-dir` | ./data | comma-separated shard directories (one `store_id` each) |
 | `-minFreeSpace` | 5 | percent of each disk reserved from uploads (repairs can still use it) |
-| `-scrubPass` | 672h | duration of one scrub pass (28 days) |
+| `-scrubPass` | 672h | duration of one scrub pass (`28d`, `0` = off) |
 | `-scrubGap` | 24h | pause between scrub passes |
+| `-cleanupPass` | 24h | duration of one cleanup pass (`0` = off) |
 | `-maxWrites` | 1 | max concurrent disk writers per `-dir` |
 | `-maxReads` | 4 | max concurrent disk read syscalls per `-dir` |
+| `-maxFlush` | 32 | max concurrent writeback flush waits per `-dir` |
 | `-writeBuf` | 4MiB | per-PUT userspace write buffer size (`>= 64KiB`) |
 | `-readBuf` | 1MiB | per-GET read buffer size (`>= 64KiB`) |
 | `-maxWriteMem` | 64MiB | max PUT write buffer memory per `-dir` (`>= -writeBuf`) |
@@ -121,6 +123,9 @@ Run `filescale <command> -h` to see all flags.
 | `-maxDirtyFiles` | 256 | max dirty shard files in kernel writeback per `-dir` |
 | `-maxWriteRate` | 0 (off) | optional per-`-dir` disk write cap in bytes/s (e.g. `20M`) |
 | `-maxReadRate` | 0 (off) | optional per-`-dir` disk read cap in bytes/s (e.g. `30M`) |
+| `-maxWriteOps` | 0 (off) | optional per-`-dir` disk write cap in ops/s |
+| `-maxReadOps` | 0 (off) | optional per-`-dir` disk read cap in ops/s |
+| `-evictReads` | off | evict read shard pages from page cache via `FADV_DONTNEED` |
 
 ## Build
 
@@ -281,7 +286,7 @@ Files up to 64 MiB fit in a single part and are re-uploaded from the start. Unfi
 - **Plain HTTP**: There is no TLS. `-token` and `-metricsAuth` stop unauthenticated requests, but traffic is still unencrypted.
   - Keep serves, stores, and metrics on a private network. `-metricsPort` has no auth unless `-metricsAuth` is set, and its labels include store addresses and disk paths.
 - **Store disks**: Store defaults are tuned for spinning HDDs and shared hosts (`-maxWrites 1`, `-maxReads 4`, `-writeBuf 4MiB`, `-readBuf 1MiB`, `-maxWriteMem 64MiB`, `-maxReadMem 64MiB`, `-maxDirty 16MiB`, `-maxDirtyFiles 256`, `O_NOATIME`, and bounded `sync_file_range` + `FADV_DONTNEED` writeback).
-  - On shared hosting slots with strict I/O budgets, add `-maxWriteRate` / `-maxReadRate` on `store` and `-repairRate` on `serve`, raise `-slowRead` (e.g. `2s`) to avoid parity failover on brief neighbor stutters, or lower `-maxDirty` / `-maxDirtyFiles` (e.g. `-maxDirty 8M -maxDirtyFiles 64`).
+  - On shared hosting slots with strict I/O or page-cache budgets, add `-evictReads -maxFlush 1 -maxWriteOps 3 -maxReadOps 20 -scrubPass 0 -cleanupPass 168h` (plus `-maxWriteRate` / `-maxReadRate` on `store`, `-repairRate` and `-slowRead 2s` on `serve`), or lower `-maxDirty` / `-maxDirtyFiles`.
   - On dedicated NVMe/SSD hosts, raise `-maxWrites`, `-maxReads`, `-maxDirty`, and `-maxWriteMem` (e.g. `-maxWrites 4 -maxReads 16 -maxDirty 64M -maxWriteMem 256M`).
   - On dedicated hosts you control, use XFS (or ext4) mounted with `noatime`, set `read_ahead_kb` to 1-4 MiB on HDDs, keep `vm.dirty_bytes` low, and use `mq-deadline` (or `bfq` if read latency degrades during uploads).
 - **Upgrades (rolling restarts)**: Upgrade stores first, then serves.

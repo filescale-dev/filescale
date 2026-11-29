@@ -88,6 +88,48 @@ func NewRateLimiter(bytesPerSec int64) *RateLimiter {
 	return &RateLimiter{rate: bytesPerSec}
 }
 
+// TryWait waits up to maxWait for n units; if the projected wait exceeds
+// maxWait, it returns (false, nil) immediately without advancing next.
+func (r *RateLimiter) TryWait(ctx context.Context, n int64, maxWait time.Duration) (bool, error) {
+	if r == nil || n <= 0 {
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	dur := time.Duration(float64(n) * float64(time.Second) / float64(r.rate))
+	if dur <= 0 {
+		return true, nil
+	}
+	r.mu.Lock()
+	now := time.Now()
+	base := r.next
+	if base.Before(now) {
+		base = now
+	}
+	wait := base.Sub(now)
+	if wait > maxWait {
+		r.mu.Unlock()
+		return false, nil
+	}
+	r.next = base.Add(dur)
+	r.mu.Unlock()
+	if wait <= 0 {
+		return true, nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true, nil
+	case <-ctx.Done():
+		r.mu.Lock()
+		r.next = r.next.Add(-dur)
+		r.mu.Unlock()
+		return false, ctx.Err()
+	}
+}
+
 func (r *RateLimiter) Wait(ctx context.Context, n int64) error {
 	if r == nil || n <= 0 {
 		return nil

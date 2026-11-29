@@ -108,11 +108,11 @@ func TestDrainWaitFlag(t *testing.T) {
 func TestScrubFlags(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	o := storeFlags(fs)
-	if err := fs.Parse(nil); err != nil || o.scrubPass != store.DefaultScrubPass || o.scrubGap != store.DefaultScrubGap {
-		t.Fatalf("default scrub flags = (%v, %v), %v", o.scrubPass, o.scrubGap, err)
+	if err := fs.Parse(nil); err != nil || o.scrubPass != store.DefaultScrubPass || o.scrubGap != store.DefaultScrubGap || o.cleanupPass != store.DefaultCleanupPass {
+		t.Fatalf("default scrub/cleanup flags = (%v, %v, %v), %v", o.scrubPass, o.scrubGap, o.cleanupPass, err)
 	}
-	if err := fs.Parse([]string{"-scrubPass=168h", "-scrubGap=0"}); err != nil || o.scrubPass != 168*time.Hour || o.scrubGap != 0 {
-		t.Fatalf("custom scrub flags = (%v, %v), %v", o.scrubPass, o.scrubGap, err)
+	if err := fs.Parse([]string{"-scrubPass=0", "-scrubGap=0", "-cleanupPass=168h"}); err != nil || o.scrubPass != 0 || o.scrubGap != 0 || o.cleanupPass != 168*time.Hour {
+		t.Fatalf("custom scrub/cleanup flags = (%v, %v, %v), %v", o.scrubPass, o.scrubGap, o.cleanupPass, err)
 	}
 }
 
@@ -167,26 +167,30 @@ func TestStoreIOFlags(t *testing.T) {
 	if err := fs.Parse(nil); err != nil ||
 		o.maxWrites != store.DefaultMaxWrites ||
 		o.maxReads != store.DefaultMaxReads ||
+		o.maxFlush != store.DefaultMaxFlush ||
 		int64(o.writeBuf) != store.DefaultWriteBuf ||
 		int64(o.readBuf) != store.DefaultReadBuf ||
 		int64(o.maxWriteMem) != store.DefaultMaxWriteMem ||
 		int64(o.maxReadMem) != store.DefaultMaxReadMem ||
 		int64(o.maxDirty) != store.DefaultMaxDirty ||
 		o.maxDirtyFiles != store.DefaultMaxDirtyFiles ||
-		o.maxWriteRate != 0 || o.maxReadRate != 0 {
+		o.maxWriteRate != 0 || o.maxReadRate != 0 ||
+		o.maxWriteOps != 0 || o.maxReadOps != 0 || o.evictReads {
 		t.Fatalf("default store I/O flags = %+v, err=%v", *o, err)
 	}
 	if err := fs.Parse([]string{
-		"-maxWrites=2", "-maxReads=8", "-writeBuf=2M", "-readBuf=512K",
+		"-maxWrites=2", "-maxReads=8", "-maxFlush=1", "-writeBuf=2M", "-readBuf=512K",
 		"-maxWriteMem=128M", "-maxReadMem=128M",
 		"-maxDirty=32M", "-maxDirtyFiles=512", "-maxWriteRate=20M", "-maxReadRate=30M",
+		"-maxWriteOps=5", "-maxReadOps=20", "-evictReads",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if o.maxWrites != 2 || o.maxReads != 8 || int64(o.writeBuf) != 2<<20 || int64(o.readBuf) != 512<<10 ||
+	if o.maxWrites != 2 || o.maxReads != 8 || o.maxFlush != 1 || int64(o.writeBuf) != 2<<20 || int64(o.readBuf) != 512<<10 ||
 		int64(o.maxWriteMem) != 128<<20 || int64(o.maxReadMem) != 128<<20 || int64(o.maxDirty) != 32<<20 ||
 		o.maxDirtyFiles != 512 ||
-		int64(o.maxWriteRate) != 20<<20 || int64(o.maxReadRate) != 30<<20 {
+		int64(o.maxWriteRate) != 20<<20 || int64(o.maxReadRate) != 30<<20 ||
+		o.maxWriteOps != 5 || o.maxReadOps != 20 || !o.evictReads {
 		t.Fatalf("custom store I/O flags = %+v", *o)
 	}
 }
@@ -457,11 +461,12 @@ func TestCLIValidationBeforeSupervise(t *testing.T) {
 		{"serve", "-metricsAuth", ":s3cr3t"},
 		{"serve", "-metricsAuth", "alice:"},
 		{"store", "-minFreeSpace", "101"},
-		{"store", "-scrubPass", "0"},
 		{"store", "-scrubPass", "-1s"},
 		{"store", "-scrubGap", "-1s"},
+		{"store", "-cleanupPass", "-1s"},
 		{"store", "-maxWrites", "0"},
 		{"store", "-maxReads", "0"},
+		{"store", "-maxFlush", "0"},
 		{"store", "-writeBuf", "1024"},
 		{"store", "-writeBuf", "70000", "-maxWriteMem", "68000"},
 		{"store", "-maxWriteMem", "1M"},
@@ -473,6 +478,8 @@ func TestCLIValidationBeforeSupervise(t *testing.T) {
 		{"store", "-maxDirtyFiles", "-1"},
 		{"store", "-maxWriteRate", "-1"},
 		{"store", "-maxReadRate", "-1"},
+		{"store", "-maxWriteOps", "-1"},
+		{"store", "-maxReadOps", "-1"},
 		{"serve", "-repairRate", "-1"},
 		{"store", "-metricsAuth", "nocolon"},
 	} {
@@ -489,6 +496,14 @@ func TestCLIValidationBeforeSupervise(t *testing.T) {
 		if args[1] == "-metricsAuth" && strings.Contains(string(out), args[2]) {
 			t.Errorf("%v: output leaked secret:\n%s", args, out)
 		}
+	}
+
+	// -scrubPass 0 and -cleanupPass 0 are valid and must pass through to later flag checks
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	out, err := exec.CommandContext(ctx, bin, "store", "-scrubPass", "0", "-cleanupPass", "0", "-minFreeSpace", "101").CombinedOutput()
+	cancel()
+	if err == nil || !strings.Contains(string(out), "-minFreeSpace") {
+		t.Errorf("-scrubPass 0 -cleanupPass 0 validation failed unexpectedly: err=%v out=%s", err, out)
 	}
 
 	for _, args := range [][]string{{"serve"}, {"store"}, {"serve", "-h"}} {
