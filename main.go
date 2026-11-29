@@ -65,10 +65,11 @@ type storeOpts struct {
 	maxWrites    int
 	maxReads     int
 	writeBuf     byteSize
-	maxWriteMem  byteSize
-	maxDirty     byteSize
-	maxWriteRate byteSize
-	maxReadRate  byteSize
+	maxWriteMem   byteSize
+	maxDirty      byteSize
+	maxDirtyFiles int
+	maxWriteRate  byteSize
+	maxReadRate   byteSize
 }
 
 func commonFlags(fs *flag.FlagSet) *commonOpts {
@@ -120,6 +121,7 @@ func storeFlags(fs *flag.FlagSet) *storeOpts {
 	fs.Var(&o.writeBuf, "writeBuf", "per-PUT userspace write buffer size (e.g. 4M, >= 64KiB)")
 	fs.Var(&o.maxWriteMem, "maxWriteMem", "max PUT write buffer memory per -dir (e.g. 64M, >= -writeBuf)")
 	fs.Var(&o.maxDirty, "maxDirty", "max dirty kernel writeback bytes per -dir (e.g. 16M, >= -writeBuf)")
+	fs.IntVar(&o.maxDirtyFiles, "maxDirtyFiles", store.DefaultMaxDirtyFiles, "max dirty shard files in kernel writeback per -dir")
 	fs.Var(&o.maxWriteRate, "maxWriteRate", "optional per-dir disk write cap in bytes/s (e.g. 20M, 0 = unlimited)")
 	fs.Var(&o.maxReadRate, "maxReadRate", "optional per-dir disk read cap in bytes/s (e.g. 30M, 0 = unlimited)")
 	return o
@@ -288,6 +290,9 @@ func main() {
 			log.Fatalf("-maxDirty %v: want >= -writeBuf (%v)", &o.maxDirty, &o.writeBuf)
 		}
 		o.writeBuf = byteSize(int64(o.writeBuf) &^ 4095)
+		if o.maxDirtyFiles <= 0 {
+			log.Fatalf("-maxDirtyFiles %d: want > 0", o.maxDirtyFiles)
+		}
 		if o.maxWriteRate < 0 {
 			log.Fatalf("-maxWriteRate %v: want >= 0", &o.maxWriteRate)
 		}
@@ -423,7 +428,8 @@ func runStore(c *commonOpts, o *storeOpts) {
 		DB: d, Client: client, ScrubPass: o.scrubPass, ScrubGap: o.scrubGap,
 		MaxWrites: o.maxWrites, MaxReads: o.maxReads,
 		WriteBuf: int64(o.writeBuf), MaxWriteMem: int64(o.maxWriteMem), MaxDirty: int64(o.maxDirty),
-		MaxWriteRate: int64(o.maxWriteRate), MaxReadRate: int64(o.maxReadRate),
+		MaxDirtyFiles: o.maxDirtyFiles,
+		MaxWriteRate:  int64(o.maxWriteRate), MaxReadRate: int64(o.maxReadRate),
 	})
 	if err != nil {
 		log.Fatal(err)

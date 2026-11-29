@@ -170,17 +170,19 @@ func TestStoreIOFlags(t *testing.T) {
 		int64(o.writeBuf) != store.DefaultWriteBuf ||
 		int64(o.maxWriteMem) != store.DefaultMaxWriteMem ||
 		int64(o.maxDirty) != store.DefaultMaxDirty ||
+		o.maxDirtyFiles != store.DefaultMaxDirtyFiles ||
 		o.maxWriteRate != 0 || o.maxReadRate != 0 {
 		t.Fatalf("default store I/O flags = %+v, err=%v", *o, err)
 	}
 	if err := fs.Parse([]string{
 		"-maxWrites=2", "-maxReads=8", "-writeBuf=2M", "-maxWriteMem=128M",
-		"-maxDirty=32M", "-maxWriteRate=20M", "-maxReadRate=30M",
+		"-maxDirty=32M", "-maxDirtyFiles=512", "-maxWriteRate=20M", "-maxReadRate=30M",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if o.maxWrites != 2 || o.maxReads != 8 || int64(o.writeBuf) != 2<<20 ||
 		int64(o.maxWriteMem) != 128<<20 || int64(o.maxDirty) != 32<<20 ||
+		o.maxDirtyFiles != 512 ||
 		int64(o.maxWriteRate) != 20<<20 || int64(o.maxReadRate) != 30<<20 {
 		t.Fatalf("custom store I/O flags = %+v", *o)
 	}
@@ -461,6 +463,8 @@ func TestCLIValidationBeforeSupervise(t *testing.T) {
 		{"store", "-writeBuf", "70000", "-maxWriteMem", "68000"},
 		{"store", "-maxWriteMem", "1M"},
 		{"store", "-maxDirty", "1M"},
+		{"store", "-maxDirtyFiles", "0"},
+		{"store", "-maxDirtyFiles", "-1"},
 		{"store", "-maxWriteRate", "-1"},
 		{"store", "-maxReadRate", "-1"},
 		{"serve", "-repairRate", "-1"},

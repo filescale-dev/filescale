@@ -24,11 +24,12 @@ import (
 )
 
 const (
-	DefaultMaxWrites   = 1
-	DefaultMaxReads    = 4
-	DefaultWriteBuf    = 4 << 20
-	DefaultMaxWriteMem = 64 << 20
-	DefaultMaxDirty    = 16 << 20
+	DefaultMaxWrites     = 1
+	DefaultMaxReads      = 4
+	DefaultWriteBuf      = 4 << 20
+	DefaultMaxWriteMem   = 64 << 20
+	DefaultMaxDirty      = 16 << 20
+	DefaultMaxDirtyFiles = 256
 )
 
 const (
@@ -49,10 +50,11 @@ type Config struct {
 	MaxWrites    int           // concurrent disk writers per dir; 0 = DefaultMaxWrites
 	MaxReads     int           // concurrent disk read syscalls per dir; 0 = DefaultMaxReads
 	WriteBuf     int64         // per-PUT write buffer bytes; 0 = DefaultWriteBuf
-	MaxWriteMem  int64         // max PUT write buffer RAM per dir; 0 = DefaultMaxWriteMem
-	MaxDirty     int64         // max dirty writeback bytes per dir; 0 = DefaultMaxDirty
-	MaxWriteRate int64         // per-dir disk write cap in bytes/s; 0 = unlimited
-	MaxReadRate  int64         // per-dir disk read cap in bytes/s; 0 = unlimited
+	MaxWriteMem   int64         // max PUT write buffer RAM per dir; 0 = DefaultMaxWriteMem
+	MaxDirty      int64         // max dirty writeback bytes per dir; 0 = DefaultMaxDirty
+	MaxDirtyFiles int           // max dirty writeback files per dir; 0 = DefaultMaxDirtyFiles
+	MaxWriteRate  int64         // per-dir disk write cap in bytes/s; 0 = unlimited
+	MaxReadRate   int64         // per-dir disk read cap in bytes/s; 0 = unlimited
 }
 
 type Store struct {
@@ -133,6 +135,12 @@ func New(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("maxDirty %d: want >= writeBuf (%d)", cfg.MaxDirty, cfg.WriteBuf)
 	}
 	cfg.WriteBuf &^= 4095
+	if cfg.MaxDirtyFiles < 0 {
+		return nil, fmt.Errorf("maxDirtyFiles %d: want >= 0", cfg.MaxDirtyFiles)
+	}
+	if cfg.MaxDirtyFiles == 0 {
+		cfg.MaxDirtyFiles = DefaultMaxDirtyFiles
+	}
 	if cfg.MaxWriteRate < 0 {
 		return nil, fmt.Errorf("maxWriteRate %d: want >= 0", cfg.MaxWriteRate)
 	}
@@ -160,7 +168,6 @@ func New(cfg Config) (*Store, error) {
 			return &b
 		}},
 	}
-	maxDirtyFiles := int(max(4, min(64, cfg.MaxDirty/(1<<20))))
 	for _, dir := range cfg.Dirs {
 		id, err := storeID(dir)
 		if err != nil {
@@ -177,7 +184,7 @@ func New(cfg Config) (*Store, error) {
 			writeSem:   make(chan struct{}, cfg.MaxWrites),
 			readSem:    make(chan struct{}, cfg.MaxReads),
 			bufs:       newBufBudget(cfg.MaxWriteMem),
-			wb:         newWriteback(dir, cfg.MaxDirty, maxDirtyFiles),
+			wb:         newWriteback(dir, cfg.MaxDirty, cfg.MaxDirtyFiles),
 			writeLimit: shard.NewRateLimiter(cfg.MaxWriteRate),
 			readLimit:  shard.NewRateLimiter(cfg.MaxReadRate),
 		}
@@ -379,28 +386,36 @@ func (s *Store) writeShardSingle(ctx context.Context, d *disk, path string, body
 		off += n
 		left -= int64(n)
 	}
-	if err := acquireSem(ctx, d.writeSem); err != nil {
-		return err
-	}
-	defer func() { <-d.writeSem }()
-	if err := d.writeLimit.Wait(ctx, total); err != nil {
-		return err
-	}
-	// skip fallocate: delalloc gives one contiguous extent without unwritten-extent conversion
-	f, err := createTemp(path)
+	var f *os.File
+	err := func() error {
+		if err := acquireSem(ctx, d.writeSem); err != nil {
+			return err
+		}
+		defer func() { <-d.writeSem }()
+		if err := d.writeLimit.Wait(ctx, total); err != nil {
+			return err
+		}
+		// skip fallocate: delalloc gives one contiguous extent without unwritten-extent conversion
+		var err error
+		f, err = createTemp(path)
+		if err != nil {
+			return err
+		}
+		tmp := f.Name()
+		if _, err := f.Write(buf); err != nil {
+			f.Close()
+			os.Remove(tmp)
+			return err
+		}
+		syncFileRangeWrite(f, 0, total)
+		if err := os.Rename(tmp, path); err != nil {
+			f.Close()
+			os.Remove(tmp)
+			return err
+		}
+		return nil
+	}()
 	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(buf); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	syncFileRangeWrite(f, 0, total)
-	if err := os.Rename(tmp, path); err != nil {
-		f.Close()
-		os.Remove(tmp)
 		return err
 	}
 	buf = nil
@@ -430,62 +445,85 @@ func (s *Store) writeShardMulti(ctx context.Context, d *disk, path string, body 
 		}
 	}()
 
+	multiWindow := s.WriteBuf
+	if s.MaxDirty >= 2*s.WriteBuf {
+		multiWindow = 2 * s.WriteBuf
+	}
+	drainTarget := max(0, s.MaxDirty-multiWindow)
+
 	flush := func(n int, final bool) error {
-		if err := acquireSem(ctx, d.writeSem); err != nil {
-			return err
-		}
-		defer func() { <-d.writeSem }()
-		if err := d.writeLimit.Wait(ctx, int64(n)); err != nil {
-			return err
-		}
-		if f == nil {
-			if !final {
-				d.wb.drain()
-			}
-			var err error
-			f, err = createTemp(path)
-			if err != nil {
+		if f == nil && !final {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			tmp = f.Name()
-			if !final {
-				preallocate(f, total)
-			}
+			d.wb.drainTo(drainTarget)
 		}
-		if _, err := f.Write(buf[:n]); err != nil {
-			return err
-		}
-		if final {
-			syncFileRangeWrite(f, fileOff, int64(n))
-			if err := os.Rename(tmp, path); err != nil {
+		var (
+			wbFile  *os.File
+			wbOff   int64
+			wbBytes int64
+		)
+		err := func() error {
+			if err := acquireSem(ctx, d.writeSem); err != nil {
 				return err
 			}
-			waitOff := fileOff
-			if prevLen > 0 {
-				waitOff = prevOff
+			defer func() { <-d.writeSem }()
+			if err := d.writeLimit.Wait(ctx, int64(n)); err != nil {
+				return err
 			}
-			wf := f
-			f = nil
-			ok = true
-			d.wb.add(wf, waitOff, fileOff+int64(n)-waitOff)
-			return nil
-		}
-		syncFileRangeWrite(f, fileOff, int64(n))
-		if s.MaxDirty >= 2*s.WriteBuf {
-			if prevLen > 0 {
-				if err := syncFileRangeWait(f, prevOff, prevLen); err != nil {
+			if f == nil {
+				var err error
+				f, err = createTemp(path)
+				if err != nil {
 					return err
 				}
-				dontNeedRange(f, prevOff, prevLen)
+				tmp = f.Name()
+				if !final {
+					preallocate(f, total)
+				}
 			}
-			prevOff, prevLen = fileOff, int64(n)
-		} else {
-			if err := syncFileRangeWait(f, fileOff, int64(n)); err != nil {
+			if _, err := f.Write(buf[:n]); err != nil {
 				return err
 			}
-			dontNeedRange(f, fileOff, int64(n))
+			if final {
+				syncFileRangeWrite(f, fileOff, int64(n))
+				if err := os.Rename(tmp, path); err != nil {
+					return err
+				}
+				wbOff = fileOff
+				if prevLen > 0 {
+					wbOff = prevOff
+				}
+				wbBytes = fileOff + int64(n) - wbOff
+				wbFile = f
+				f = nil
+				ok = true
+				return nil
+			}
+			syncFileRangeWrite(f, fileOff, int64(n))
+			if s.MaxDirty >= 2*s.WriteBuf {
+				if prevLen > 0 {
+					if err := syncFileRangeWait(f, prevOff, prevLen); err != nil {
+						return err
+					}
+					dontNeedRange(f, prevOff, prevLen)
+				}
+				prevOff, prevLen = fileOff, int64(n)
+			} else {
+				if err := syncFileRangeWait(f, fileOff, int64(n)); err != nil {
+					return err
+				}
+				dontNeedRange(f, fileOff, int64(n))
+			}
+			fileOff += int64(n)
+			return nil
+		}()
+		if err != nil {
+			return err
 		}
-		fileOff += int64(n)
+		if wbFile != nil {
+			d.wb.add(wbFile, wbOff, wbBytes)
+		}
 		return nil
 	}
 

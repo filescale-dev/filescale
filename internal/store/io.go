@@ -11,6 +11,8 @@ import (
 
 var wbIdle = 250 * time.Millisecond
 
+const wbFlushBatch = 32
+
 func acquireSem(ctx context.Context, sem chan struct{}) error {
 	if sem == nil {
 		return nil
@@ -136,6 +138,7 @@ type writeback struct {
 	dir      string
 	maxBytes int64
 	maxFiles int
+	flushFn  func(wbItem) // defaults to flushOne; overridable in tests
 
 	flushMu   sync.Mutex
 	mu        sync.Mutex
@@ -150,7 +153,9 @@ type writeback struct {
 }
 
 func newWriteback(dir string, maxBytes int64, maxFiles int) *writeback {
-	return &writeback{dir: dir, maxBytes: maxBytes, maxFiles: maxFiles}
+	w := &writeback{dir: dir, maxBytes: maxBytes, maxFiles: maxFiles}
+	w.flushFn = w.flushOne
+	return w
 }
 
 func (w *writeback) add(f *os.File, off, n int64) {
@@ -164,8 +169,15 @@ func (w *writeback) add(f *os.File, off, n int64) {
 	over := w.count > w.maxFiles || w.bytes > w.maxBytes
 	w.mu.Unlock()
 	if over {
-		w.flushWhile(func() bool { return w.count > w.maxFiles || w.bytes > w.maxBytes })
+		w.flushWhile(true, func(c int, b int64) bool { return c > w.maxFiles || b > w.maxBytes })
 	}
+}
+
+func (w *writeback) drainTo(maxBytes int64) {
+	if w.dirtyBytes.Load() <= maxBytes {
+		return
+	}
+	w.flushWhile(false, func(_ int, b int64) bool { return b > maxBytes })
 }
 
 func (w *writeback) drain() {
@@ -176,7 +188,7 @@ func (w *writeback) drain() {
 		w.idleTimer = nil
 	}
 	w.mu.Unlock()
-	w.flushWhile(func() bool { return true })
+	w.flushWhile(false, func(int, int64) bool { return true })
 }
 
 func (w *writeback) armIdleLocked() {
@@ -185,28 +197,60 @@ func (w *writeback) armIdleLocked() {
 	if w.idleTimer != nil {
 		w.idleTimer.Stop()
 	}
-	w.idleTimer = time.AfterFunc(wbIdle, func() { w.flushWhile(func() bool { return w.gen == gen }) })
+	w.idleTimer = time.AfterFunc(wbIdle, func() {
+		w.flushWhile(false, func(int, int64) bool { return w.gen == gen })
+	})
 }
 
-func (w *writeback) flushWhile(need func() bool) {
+func (w *writeback) flushWhile(batchSmall bool, need func(count int, bytes int64) bool) {
 	w.flushMu.Lock()
 	defer w.flushMu.Unlock()
 	for {
 		w.mu.Lock()
-		if len(w.queue) == 0 || !need() {
+		if len(w.queue) == 0 || !need(w.count, w.bytes) {
 			w.mu.Unlock()
 			return
 		}
-		item := w.popLocked()
+		var batch []wbItem
+		var batchBytes int64
+		remCount, remBytes := w.count, w.bytes
+		for len(w.queue) > 0 && len(batch) < wbFlushBatch {
+			next := w.queue[0]
+			if len(batch) > 0 && !need(remCount, remBytes) {
+				// batch small files together so SATA NCQ / filesystem elevator sorts them concurrently
+				if !batchSmall || (remCount <= max(1, w.maxFiles/2) && remBytes <= w.maxBytes/2) || batchBytes+next.n > w.maxBytes/4 {
+					break
+				}
+			}
+			item := w.popLocked()
+			batch = append(batch, item)
+			batchBytes += item.n
+			remCount--
+			remBytes -= item.n
+		}
 		w.mu.Unlock()
-		w.flushOne(item)
+
+		w.flushBatch(batch)
+
 		w.mu.Lock()
-		w.bytes -= item.n
-		w.count--
+		w.bytes -= batchBytes
+		w.count -= len(batch)
 		w.dirtyBytes.Store(w.bytes)
 		w.dirtyFiles.Store(int64(w.count))
 		w.mu.Unlock()
 	}
+}
+
+func (w *writeback) flushBatch(items []wbItem) {
+	if len(items) == 1 {
+		w.flushFn(items[0])
+		return
+	}
+	var wg sync.WaitGroup
+	for _, item := range items {
+		wg.Go(func() { w.flushFn(item) })
+	}
+	wg.Wait()
 }
 
 func (w *writeback) popLocked() wbItem {

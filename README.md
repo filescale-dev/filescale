@@ -116,6 +116,7 @@ Run `filescale <command> -h` to see all flags.
 | `-writeBuf` | 4MiB | per-PUT userspace write buffer size (`>= 64KiB`) |
 | `-maxWriteMem` | 64MiB | max PUT write buffer memory per `-dir` (`>= -writeBuf`) |
 | `-maxDirty` | 16MiB | max dirty kernel writeback bytes per `-dir` (`>= -writeBuf`) |
+| `-maxDirtyFiles` | 256 | max dirty shard files in kernel writeback per `-dir` |
 | `-maxWriteRate` | 0 (off) | optional per-`-dir` disk write cap in bytes/s (e.g. `20M`) |
 | `-maxReadRate` | 0 (off) | optional per-`-dir` disk read cap in bytes/s (e.g. `30M`) |
 
@@ -277,8 +278,8 @@ Files up to 64 MiB fit in a single part and are re-uploaded from the start. Unfi
   - `-noRepair` disables background repairs on a serve (its buckets are split across the remaining serves; keep at least one serve running repairs).
 - **Plain HTTP**: There is no TLS. `-token` and `-metricsAuth` stop unauthenticated requests, but traffic is still unencrypted.
   - Keep serves, stores, and metrics on a private network. `-metricsPort` has no auth unless `-metricsAuth` is set, and its labels include store addresses and disk paths.
-- **Store disks**: Store defaults are tuned for spinning HDDs and shared hosts (`-maxWrites 1`, `-maxReads 4`, `-writeBuf 4MiB`, `-maxWriteMem 64MiB`, `-maxDirty 16MiB`, `O_NOATIME`, and bounded `sync_file_range` + `FADV_DONTNEED` writeback).
-  - On shared hosting slots with strict I/O budgets, add `-maxWriteRate` / `-maxReadRate` on `store` and `-repairRate` on `serve`, or lower `-maxDirty` (e.g. `8M`).
+- **Store disks**: Store defaults are tuned for spinning HDDs and shared hosts (`-maxWrites 1`, `-maxReads 4`, `-writeBuf 4MiB`, `-maxWriteMem 64MiB`, `-maxDirty 16MiB`, `-maxDirtyFiles 256`, `O_NOATIME`, and bounded `sync_file_range` + `FADV_DONTNEED` writeback).
+  - On shared hosting slots with strict I/O budgets, add `-maxWriteRate` / `-maxReadRate` on `store` and `-repairRate` on `serve`, or lower `-maxDirty` / `-maxDirtyFiles` (e.g. `-maxDirty 8M -maxDirtyFiles 64`).
   - On dedicated NVMe/SSD hosts, raise `-maxWrites`, `-maxReads`, `-maxDirty`, and `-maxWriteMem` (e.g. `-maxWrites 4 -maxReads 16 -maxDirty 64M -maxWriteMem 256M`).
   - On dedicated hosts you control, use XFS (or ext4) mounted with `noatime`, set `read_ahead_kb` to 1-4 MiB on HDDs, keep `vm.dirty_bytes` low, and use `mq-deadline` (or `bfq` if read latency degrades during uploads).
 - **Upgrades (rolling restarts)**: Upgrade stores first, then serves.

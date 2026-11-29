@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -872,6 +873,7 @@ func TestConfigValidation(t *testing.T) {
 		{"memBelowBuf", func(c *Config) { c.WriteBuf = 256 << 10; c.MaxWriteMem = 128 << 10 }},
 		{"negMaxDirty", func(c *Config) { c.MaxDirty = -1 }},
 		{"dirtyBelowBuf", func(c *Config) { c.WriteBuf = 256 << 10; c.MaxDirty = 128 << 10 }},
+		{"negMaxDirtyFiles", func(c *Config) { c.MaxDirtyFiles = -1 }},
 		{"negWriteRate", func(c *Config) { c.MaxWriteRate = -1 }},
 		{"negReadRate", func(c *Config) { c.MaxReadRate = -1 }},
 	} {
@@ -1246,5 +1248,191 @@ func TestGetRangeAndLargeShard(t *testing.T) {
 	}
 	if code, _ := do(t, "GET", u, nil, "Range", "bytes=99999999-"); code != http.StatusRequestedRangeNotSatisfiable {
 		t.Errorf("out-of-range GET: %d, want 416", code)
+	}
+}
+
+func TestWritebackParallelBatch(t *testing.T) {
+	oldIdle := wbIdle
+	wbIdle = 10 * time.Second
+	t.Cleanup(func() { wbIdle = oldIdle })
+
+	wb := newWriteback(t.TempDir(), 4<<20, 10)
+	var active, peak, flushed atomic.Int64
+	ready := make(chan struct{})
+	wb.flushFn = func(item wbItem) {
+		cur := active.Add(1)
+		for {
+			old := peak.Load()
+			if cur <= old || peak.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		if cur >= 2 {
+			select {
+			case <-ready:
+			default:
+				close(ready)
+			}
+		}
+		select {
+		case <-ready:
+		case <-time.After(time.Second):
+		}
+		active.Add(-1)
+		flushed.Add(1)
+	}
+	t.Cleanup(wb.drain)
+
+	// 10 items fit within maxFiles; the 11th triggers a parallel batch flush
+	for range 10 {
+		wb.add(nil, 0, 16<<10)
+	}
+	if flushed.Load() != 0 {
+		t.Fatalf("flushed %d items before hitting maxFiles", flushed.Load())
+	}
+	wb.add(nil, 0, 16<<10)
+	if peak.Load() < 2 {
+		t.Errorf("peak concurrent flushes = %d, want >= 2", peak.Load())
+	}
+	if flushed.Load() < 2 {
+		t.Errorf("batch flushed %d items, want >= 2", flushed.Load())
+	}
+	if got := wb.dirtyFiles.Load(); got > 10 || got == 10 {
+		t.Errorf("dirtyFiles after batch = %d, want < 10 (batch headroom)", got)
+	}
+}
+
+func TestWritebackDecoupledFromWriteSem(t *testing.T) {
+	oldIdle := wbIdle
+	wbIdle = 10 * time.Second
+	t.Cleanup(func() { wbIdle = oldIdle })
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:          []string{t.TempDir()},
+		MinFree:       5,
+		Token:         token,
+		DB:            m,
+		Client:        shard.NewClient(token),
+		MaxWrites:     1,
+		WriteBuf:      128 << 10,
+		MaxWriteMem:   512 << 10,
+		MaxDirty:      256 << 10,
+		MaxDirtyFiles: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	started, release := make(chan struct{}), make(chan struct{})
+	var hooked atomic.Bool
+	origFlush := d.wb.flushFn
+	d.wb.flushFn = func(item wbItem) {
+		if hooked.CompareAndSwap(false, true) {
+			close(started)
+			<-release
+		}
+		origFlush(item)
+	}
+
+	stream := blocks(random(8 << 10))
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), stream); code != http.StatusCreated {
+		t.Fatalf("first PUT: %d %s", code, b)
+	}
+	// second PUT exceeds MaxDirtyFiles=1 and blocks inside wb.add
+	done := make(chan int, 1)
+	go func() {
+		code, _ := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), stream)
+		done <- code
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second PUT never entered wb.flushFn")
+	}
+
+	// d.writeSem must be free while wb.add is blocked flushing
+	actx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := acquireSem(actx, d.writeSem); err != nil {
+		close(release)
+		t.Fatalf("writeSem blocked while wb.add was flushing: %v", err)
+	}
+	<-d.writeSem
+	close(release)
+	if code := <-done; code != http.StatusCreated {
+		t.Fatalf("second PUT: %d, want 201", code)
+	}
+}
+
+func TestWriteShardMultiByteAwareDrain(t *testing.T) {
+	oldIdle := wbIdle
+	wbIdle = 10 * time.Second
+	t.Cleanup(func() { wbIdle = oldIdle })
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:          []string{t.TempDir()},
+		MinFree:       5,
+		Token:         token,
+		DB:            m,
+		Client:        shard.NewClient(token),
+		WriteBuf:      128 << 10,
+		MaxWriteMem:   1 << 20,
+		MaxDirty:      512 << 10,
+		MaxDirtyFiles: 256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	var flushed atomic.Int64
+	origFlush := d.wb.flushFn
+	d.wb.flushFn = func(item wbItem) {
+		flushed.Add(1)
+		origFlush(item)
+	}
+
+	// drainTarget = MaxDirty (512 KiB) - 2*WriteBuf (256 KiB) = 256 KiB.
+	// 4 x 20 KiB (~80 KiB <= 256 KiB): multi-chunk PUT must not trigger any drain.
+	small := blocks(random(20 << 10))
+	for range 4 {
+		if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), small); code != http.StatusCreated {
+			t.Fatalf("small PUT: %d %s", code, b)
+		}
+	}
+	large := blocks(random(240 << 10))
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), large); code != http.StatusCreated {
+		t.Fatalf("multi PUT under budget: %d %s", code, b)
+	}
+	if got := flushed.Load(); got != 0 {
+		t.Errorf("multi PUT drained %d small files when wb was under budget, want 0", got)
+	}
+
+	// Reset, then queue 12 x 32 KiB (~384 KiB > 256 KiB): multi-chunk PUT drains only down to <= 256 KiB.
+	d.wb.drain()
+	flushed.Store(0)
+	med := blocks(random(32 << 10))
+	for range 12 {
+		if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), med); code != http.StatusCreated {
+			t.Fatalf("med PUT: %d %s", code, b)
+		}
+	}
+	if flushed.Load() != 0 {
+		t.Fatalf("med PUTs unexpectedly flushed %d items", flushed.Load())
+	}
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), large); code != http.StatusCreated {
+		t.Fatalf("multi PUT over budget: %d %s", code, b)
+	}
+	if got := flushed.Load(); got == 0 || got >= 12 {
+		t.Errorf("byte-aware drain flushed %d of 12 small files, want partial drain (1..11)", got)
 	}
 }
