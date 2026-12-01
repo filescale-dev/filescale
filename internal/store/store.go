@@ -55,7 +55,7 @@ type Config struct {
 	DisableCleanup bool          // disable background cleanup loop
 	MaxWrites      int           // concurrent disk writers per dir; 0 = DefaultMaxWrites
 	MaxReads       int           // concurrent disk read syscalls per dir; 0 = DefaultMaxReads
-	MaxFlush       int           // max concurrent writeback flush waits per dir; 0 = DefaultMaxFlush
+	MaxFlush       int           // max concurrent writeback flushes per dir; 0 = DefaultMaxFlush
 	WriteBuf       int64         // per-PUT write buffer bytes; 0 = DefaultWriteBuf
 	ReadBuf        int64         // per-GET read buffer bytes; 0 = DefaultReadBuf
 	MaxWriteMem    int64         // max PUT write buffer RAM per dir; 0 = DefaultMaxWriteMem
@@ -85,7 +85,7 @@ type disk struct {
 	dir        string
 	inflight   atomic.Int64 // bytes of PUTs in progress
 	failed     atomic.Bool  // failed its last probe
-	busy       atomic.Int64 // PUTs rejected with 503 when write budget/IOPS limit was full
+	busy       atomic.Int64 // PUTs rejected with 503 when write admission was busy
 	readBusy   atomic.Int64 // GETs rejected with 503 when read buffer budget was full
 	writeSem   chan struct{}
 	readSem    chan struct{}
@@ -231,6 +231,7 @@ func New(cfg Config) (*Store, error) {
 			log.Printf("skipping disk %s: store %s has shards but no stores row (wrong -keyspace or -cassandra, or a decommissioned disk), empty it to reuse it", dir, id)
 			continue
 		}
+		writeLimit := shard.NewRateLimiter(cfg.MaxWriteRate)
 		d := &disk{
 			id:         id,
 			dir:        dir,
@@ -238,8 +239,8 @@ func New(cfg Config) (*Store, error) {
 			readSem:    make(chan struct{}, cfg.MaxReads),
 			bufs:       newBufBudget(cfg.MaxWriteMem),
 			readBufs:   newBufBudget(cfg.MaxReadMem),
-			wb:         newWriteback(dir, cfg.MaxDirty, cfg.MaxDirtyFiles, cfg.MaxFlush),
-			writeLimit: shard.NewRateLimiter(cfg.MaxWriteRate),
+			wb:         newWriteback(dir, cfg.MaxDirty, cfg.MaxDirtyFiles, cfg.MaxFlush, writeLimit),
+			writeLimit: writeLimit,
 			readLimit:  shard.NewRateLimiter(cfg.MaxReadRate),
 			writeOps:   shard.NewRateLimiter(int64(cfg.MaxWriteOps)),
 			readOps:    shard.NewRateLimiter(int64(cfg.MaxReadOps)),
@@ -387,8 +388,9 @@ func (s *Store) put(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "disk full", http.StatusInsufficientStorage)
 		return
 	}
+	deadline := time.Now().Add(busyWait)
 	charge := s.putCharge(size)
-	if !d.bufs.acquire(r.Context(), charge, busyWait) {
+	if !d.bufs.acquire(r.Context(), charge, max(0, time.Until(deadline))) {
 		if r.Context().Err() == nil {
 			d.busy.Add(1)
 			http.Error(w, "disk busy", http.StatusServiceUnavailable)
@@ -396,7 +398,21 @@ func (s *Store) put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer d.bufs.release(charge)
-	allowed, err := d.writeOps.TryWait(r.Context(), 1, busyWait)
+	if d.wb.projectedDelay() > max(0, time.Until(deadline)) {
+		d.busy.Add(1)
+		http.Error(w, "disk busy", http.StatusServiceUnavailable)
+		return
+	}
+	okRoom, err := d.wb.waitRoom(r.Context(), max(0, time.Until(deadline)))
+	if err != nil {
+		return
+	}
+	if !okRoom || d.wb.projectedDelay() > max(0, time.Until(deadline)) {
+		d.busy.Add(1)
+		http.Error(w, "disk busy", http.StatusServiceUnavailable)
+		return
+	}
+	allowed, err := d.writeOps.TryWait(r.Context(), 1, max(0, time.Until(deadline)))
 	if err != nil {
 		return
 	}
@@ -457,9 +473,6 @@ func (s *Store) writeShardSingle(ctx context.Context, d *disk, path string, body
 			return err
 		}
 		defer func() { <-d.writeSem }()
-		if err := d.writeLimit.Wait(ctx, total); err != nil {
-			return err
-		}
 		// skip fallocate: delalloc gives one contiguous extent without unwritten-extent conversion
 		var err error
 		f, err = createTemp(path)
@@ -472,7 +485,6 @@ func (s *Store) writeShardSingle(ctx context.Context, d *disk, path string, body
 			os.Remove(tmp)
 			return err
 		}
-		syncFileRangeWrite(f, 0, total)
 		if err := os.Rename(tmp, path); err != nil {
 			f.Close()
 			os.Remove(tmp)
@@ -498,8 +510,6 @@ func (s *Store) writeShardMulti(ctx context.Context, d *disk, path string, body 
 		tmp     string
 		ok      bool
 		fileOff int64
-		prevOff int64
-		prevLen int64
 	)
 	defer func() {
 		if f != nil {
@@ -510,11 +520,7 @@ func (s *Store) writeShardMulti(ctx context.Context, d *disk, path string, body 
 		}
 	}()
 
-	multiWindow := s.WriteBuf
-	if s.MaxDirty >= 2*s.WriteBuf {
-		multiWindow = 2 * s.WriteBuf
-	}
-	drainTarget := max(0, s.MaxDirty-multiWindow)
+	drainTarget := max(0, s.MaxDirty-s.WriteBuf)
 
 	flush := func(n int, final bool) error {
 		if f == nil && !final {
@@ -528,19 +534,12 @@ func (s *Store) writeShardMulti(ctx context.Context, d *disk, path string, body 
 				return err
 			}
 		}
-		var (
-			wbFile  *os.File
-			wbOff   int64
-			wbBytes int64
-		)
+		var wbFile *os.File
 		err := func() error {
 			if err := acquireSem(ctx, d.writeSem); err != nil {
 				return err
 			}
 			defer func() { <-d.writeSem }()
-			if err := d.writeLimit.Wait(ctx, int64(n)); err != nil {
-				return err
-			}
 			if f == nil {
 				var err error
 				f, err = createTemp(path)
@@ -556,44 +555,26 @@ func (s *Store) writeShardMulti(ctx context.Context, d *disk, path string, body 
 				return err
 			}
 			if final {
-				syncFileRangeWrite(f, fileOff, int64(n))
 				if err := os.Rename(tmp, path); err != nil {
 					return err
 				}
-				wbOff = fileOff
-				if prevLen > 0 {
-					wbOff = prevOff
-				}
-				wbBytes = fileOff + int64(n) - wbOff
 				wbFile = f
 				f = nil
 				ok = true
-				return nil
 			}
-			syncFileRangeWrite(f, fileOff, int64(n))
-			if s.MaxDirty >= 2*s.WriteBuf {
-				if prevLen > 0 {
-					if err := syncFileRangeWait(f, prevOff, prevLen); err != nil {
-						return err
-					}
-					dontNeedRange(f, prevOff, prevLen)
-				}
-				prevOff, prevLen = fileOff, int64(n)
-			} else {
-				if err := syncFileRangeWait(f, fileOff, int64(n)); err != nil {
-					return err
-				}
-				dontNeedRange(f, fileOff, int64(n))
-			}
-			fileOff += int64(n)
 			return nil
 		}()
 		if err != nil {
 			return err
 		}
 		if wbFile != nil {
-			d.wb.add(wbFile, wbOff, wbBytes)
+			d.wb.add(wbFile, fileOff, int64(n))
+			return nil
 		}
+		if err := d.wb.flushSync(ctx, f, fileOff, int64(n), true); err != nil {
+			return err
+		}
+		fileOff += int64(n)
 		return nil
 	}
 

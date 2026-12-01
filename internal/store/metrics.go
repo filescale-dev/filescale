@@ -38,7 +38,7 @@ func (s *Store) Metrics(m *metrics.Writer) {
 		func(d *disk) float64 { return float64(d.wb.dirtyBytes.Load()) })
 	each(m.Gauge, "filescale_disk_dirty_files", "Shard files in kernel writeback tracked by the dirty window.",
 		func(d *disk) float64 { return float64(d.wb.dirtyFiles.Load()) })
-	each(m.Counter, "filescale_disk_busy_total", "Shard PUTs rejected with 503 because the write buffer budget was full.",
+	each(m.Counter, "filescale_disk_busy_total", "Shard PUTs rejected with 503 because disk write admission was busy.",
 		func(d *disk) float64 { return float64(d.busy.Load()) })
 	each(m.Counter, "filescale_disk_read_busy_total", "Shard GETs rejected with 503 because the read buffer budget was full.",
 		func(d *disk) float64 { return float64(d.readBusy.Load()) })

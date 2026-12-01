@@ -566,14 +566,12 @@ func (s *Store) rebuildBlocks(ctx context.Context, d *disk, file *os.File, f *db
 		if err := acquireSem(ctx, d.writeSem); err != nil {
 			return err
 		}
-		defer func() { <-d.writeSem }()
-		if err := d.writeLimit.Wait(ctx, int64(buffered)); err != nil {
-			return err
+		_, werr := file.WriteAt(buf[:buffered], chunkOff)
+		<-d.writeSem
+		if werr != nil {
+			return werr
 		}
-		if _, err := file.WriteAt(buf[:buffered], chunkOff); err != nil {
-			return err
-		}
-		if err := syncFileRangeWait(file, chunkOff, int64(buffered)); err != nil {
+		if err := d.wb.flushSync(ctx, file, chunkOff, int64(buffered), false); err != nil {
 			return err
 		}
 		chunkOff += int64(buffered)

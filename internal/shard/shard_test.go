@@ -147,3 +147,39 @@ func TestRateLimiterTryWait(t *testing.T) {
 		t.Errorf("rejected calls advanced next: waited %v", took)
 	}
 }
+
+func TestRateLimiterDelayAndDuration(t *testing.T) {
+	var nilRL *RateLimiter
+	if d := nilRL.Delay(); d != 0 {
+		t.Errorf("nil Delay = %v, want 0", d)
+	}
+	if d := nilRL.Duration(1 << 20); d != 0 {
+		t.Errorf("nil Duration = %v, want 0", d)
+	}
+	rl := NewRateLimiter(1 << 20) // 1 MiB/s
+	if d := rl.Duration(0); d != 0 {
+		t.Errorf("Duration(0) = %v, want 0", d)
+	}
+	if d := rl.Duration(256 << 10); d != 250*time.Millisecond {
+		t.Errorf("Duration(256KiB) = %v, want 250ms", d)
+	}
+	if d := rl.Delay(); d != 0 {
+		t.Errorf("idle Delay = %v, want 0", d)
+	}
+	if err := rl.Wait(context.Background(), 256<<10); err != nil {
+		t.Fatal(err)
+	}
+	// Delay reports the reserved window without advancing next
+	d1 := rl.Delay()
+	d2 := rl.Delay()
+	if d1 < 150*time.Millisecond || d1 > 300*time.Millisecond {
+		t.Errorf("post-Wait Delay = %v, want ~250ms", d1)
+	}
+	if d2 > d1 {
+		t.Errorf("second Delay %v > first %v", d2, d1)
+	}
+	time.Sleep(270 * time.Millisecond)
+	if d := rl.Delay(); d != 0 {
+		t.Errorf("decayed Delay = %v, want 0", d)
+	}
+}

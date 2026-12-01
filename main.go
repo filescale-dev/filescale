@@ -128,7 +128,7 @@ func storeFlags(fs *flag.FlagSet) *storeOpts {
 	fs.DurationVar(&o.cleanupPass, "cleanupPass", store.DefaultCleanupPass, "how long a paced cleanup pass takes (0 = disable background cleanup)")
 	fs.IntVar(&o.maxWrites, "maxWrites", store.DefaultMaxWrites, "max concurrent disk writers per -dir")
 	fs.IntVar(&o.maxReads, "maxReads", store.DefaultMaxReads, "max concurrent disk read syscalls per -dir")
-	fs.IntVar(&o.maxFlush, "maxFlush", store.DefaultMaxFlush, "max concurrent writeback flush waits per -dir")
+	fs.IntVar(&o.maxFlush, "maxFlush", store.DefaultMaxFlush, "max concurrent writeback flushes per -dir")
 	fs.Var(&o.writeBuf, "writeBuf", "per-PUT userspace write buffer size (e.g. 4M, >= 64KiB)")
 	fs.Var(&o.readBuf, "readBuf", "per-GET read buffer size (e.g. 1M, >= 64KiB)")
 	fs.Var(&o.maxWriteMem, "maxWriteMem", "max PUT write buffer memory per -dir (e.g. 64M, >= -writeBuf)")

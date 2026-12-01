@@ -1358,9 +1358,10 @@ func TestWritebackParallelBatch(t *testing.T) {
 	wbIdle = 10 * time.Second
 	t.Cleanup(func() { wbIdle = oldIdle })
 
-	wb := newWriteback(t.TempDir(), 4<<20, 10, DefaultMaxFlush)
+	wb := newWriteback(t.TempDir(), 4<<20, 10, DefaultMaxFlush, nil)
 	var active, peak, flushed atomic.Int64
 	ready := make(chan struct{})
+	var readyOnce sync.Once
 	wb.flushFn = func(item wbItem) {
 		cur := active.Add(1)
 		for {
@@ -1370,11 +1371,7 @@ func TestWritebackParallelBatch(t *testing.T) {
 			}
 		}
 		if cur >= 2 {
-			select {
-			case <-ready:
-			default:
-				close(ready)
-			}
+			readyOnce.Do(func() { close(ready) })
 		}
 		select {
 		case <-ready:
@@ -1385,26 +1382,22 @@ func TestWritebackParallelBatch(t *testing.T) {
 	}
 	t.Cleanup(wb.drain)
 
-	// 10 items fit within maxFiles; the 11th triggers a parallel batch flush
-	for range 10 {
+	// 4 items sit below lowFiles (5); the 5th triggers an async parallel batch flush
+	for range 4 {
 		wb.add(nil, 0, 16<<10)
 	}
 	if flushed.Load() != 0 {
-		t.Fatalf("flushed %d items before hitting maxFiles", flushed.Load())
+		t.Fatalf("flushed %d items before hitting lowFiles", flushed.Load())
 	}
 	wb.add(nil, 0, 16<<10)
+	waitFor(t, "low-watermark parallel batch flush", func() bool { return flushed.Load() >= 2 })
 	if peak.Load() < 2 {
 		t.Errorf("peak concurrent flushes = %d, want >= 2", peak.Load())
 	}
-	if flushed.Load() < 2 {
-		t.Errorf("batch flushed %d items, want >= 2", flushed.Load())
-	}
-	if got := wb.dirtyFiles.Load(); got > 10 || got == 10 {
-		t.Errorf("dirtyFiles after batch = %d, want < 10 (batch headroom)", got)
-	}
+	waitFor(t, "batch drained below lowFiles", func() bool { return wb.dirtyFiles.Load() < 5 })
 
 	// maxFlush=1 must strictly serialize flushFn calls even when maxDirtyFiles > 1
-	wb1 := newWriteback(t.TempDir(), 4<<20, 4, 1)
+	wb1 := newWriteback(t.TempDir(), 4<<20, 4, 1, nil)
 	var act1, peak1, flushed1 atomic.Int64
 	wb1.flushFn = func(item wbItem) {
 		cur := act1.Add(1)
@@ -1425,6 +1418,30 @@ func TestWritebackParallelBatch(t *testing.T) {
 	wb1.drain()
 	if peak1.Load() != 1 || flushed1.Load() != 6 {
 		t.Errorf("maxFlush=1: peak=%d flushed=%d, want peak=1 flushed=6", peak1.Load(), flushed1.Load())
+	}
+
+	// writeLimit must also serialize flushFn calls even when maxFlush > 1
+	wbRate := newWriteback(t.TempDir(), 4<<20, 8, DefaultMaxFlush, shard.NewRateLimiter(1<<20))
+	var actR, peakR, flushedR atomic.Int64
+	wbRate.flushFn = func(item wbItem) {
+		cur := actR.Add(1)
+		for {
+			old := peakR.Load()
+			if cur <= old || peakR.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		actR.Add(-1)
+		flushedR.Add(1)
+	}
+	t.Cleanup(wbRate.drain)
+	for range 4 {
+		wbRate.add(nil, 0, 16<<10)
+	}
+	wbRate.drain()
+	if peakR.Load() != 1 || flushedR.Load() != 4 {
+		t.Errorf("rate-limited writeback: peak=%d flushed=%d, want peak=1 flushed=4", peakR.Load(), flushedR.Load())
 	}
 }
 
@@ -1527,8 +1544,8 @@ func TestWriteShardMultiByteAwareDrain(t *testing.T) {
 		origFlush(item)
 	}
 
-	// drainTarget = MaxDirty (512 KiB) - 2*WriteBuf (256 KiB) = 256 KiB.
-	// 4 x 20 KiB (~80 KiB <= 256 KiB): multi-chunk PUT must not trigger any drain.
+	// drainTarget = MaxDirty (512 KiB) - WriteBuf (128 KiB) = 384 KiB, lowBytes = 256 KiB.
+	// 4 x 20 KiB (~80 KiB) is below both: multi-chunk PUT must not trigger any drain.
 	small := blocks(random(20 << 10))
 	for range 4 {
 		if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), small); code != http.StatusCreated {
@@ -1543,23 +1560,48 @@ func TestWriteShardMultiByteAwareDrain(t *testing.T) {
 		t.Errorf("multi PUT drained %d small files when wb was under budget, want 0", got)
 	}
 
-	// Reset, then queue 12 x 32 KiB (~384 KiB > 256 KiB): multi-chunk PUT drains only down to <= 256 KiB.
-	d.wb.drain()
-	flushed.Store(0)
+	// WriteBuf (256 KiB) > MaxDirty/2 (192 KiB): drainTarget = 128 KiB < lowBytes = 192 KiB.
+	// 5 x 32 KiB (~160 KiB) sits between drainTarget and lowBytes, so multi PUT partially drains down to <= 128 KiB.
+	s2, err := New(Config{
+		Dirs:          []string{t.TempDir()},
+		MinFree:       5,
+		Token:         token,
+		DB:            db.NewMem(),
+		Client:        shard.NewClient(token),
+		WriteBuf:      256 << 10,
+		MaxWriteMem:   1 << 20,
+		MaxDirty:      384 << 10,
+		MaxDirtyFiles: 256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s2.Close)
+	srv2 := newServer(t, s2)
+	t.Cleanup(srv2.Close)
+
+	d2 := s2.list[0]
+	var flushed2 atomic.Int64
+	origFlush2 := d2.wb.flushFn
+	d2.wb.flushFn = func(item wbItem) {
+		flushed2.Add(1)
+		origFlush2(item)
+	}
 	med := blocks(random(32 << 10))
-	for range 12 {
-		if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), med); code != http.StatusCreated {
+	for range 5 {
+		if code, b := do(t, "PUT", shardURL(srv2, d2.id, newID(t), 0), med); code != http.StatusCreated {
 			t.Fatalf("med PUT: %d %s", code, b)
 		}
 	}
-	if flushed.Load() != 0 {
-		t.Fatalf("med PUTs unexpectedly flushed %d items", flushed.Load())
+	if flushed2.Load() != 0 {
+		t.Fatalf("med PUTs unexpectedly flushed %d items", flushed2.Load())
 	}
-	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), large); code != http.StatusCreated {
+	big := blocks(random(330 << 10))
+	if code, b := do(t, "PUT", shardURL(srv2, d2.id, newID(t), 0), big); code != http.StatusCreated {
 		t.Fatalf("multi PUT over budget: %d %s", code, b)
 	}
-	if got := flushed.Load(); got == 0 || got >= 12 {
-		t.Errorf("byte-aware drain flushed %d of 12 small files, want partial drain (1..11)", got)
+	if got := flushed2.Load(); got == 0 || got >= 5 {
+		t.Errorf("byte-aware drain flushed %d of 5 small files, want partial drain (1..4)", got)
 	}
 }
 
@@ -1798,5 +1840,449 @@ func TestDisableBackgroundLoops(t *testing.T) {
 	}
 	if got := metric(s.Metrics, "filescale_cleanup_last_pass_timestamp_seconds"+diskLabels(d)); got != 0 {
 		t.Errorf("cleanup ran while disabled: %v", got)
+	}
+}
+
+func TestNoEagerSyncFileRangeWrite(t *testing.T) {
+	oldIdle := wbIdle
+	wbIdle = 10 * time.Second
+	t.Cleanup(func() { wbIdle = oldIdle })
+
+	origWrite, origWait := syncRangeWrite, syncRangeWait
+	t.Cleanup(func() {
+		syncRangeWrite = origWrite
+		syncRangeWait = origWait
+	})
+	var writes, waits atomic.Int64
+	syncRangeWrite = func(f *os.File, off, n int64) {
+		writes.Add(1)
+		origWrite(f, off, n)
+	}
+	syncRangeWait = func(f *os.File, off, n int64) error {
+		waits.Add(1)
+		return origWait(f, off, n)
+	}
+
+	s, srv, _ := newStore(t, 5)
+	d := s.list[0]
+	small := blocks(random(16 << 10))
+	for range 3 {
+		if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), small); code != http.StatusCreated {
+			t.Fatalf("PUT: %d %s", code, b)
+		}
+	}
+	if writes.Load() != 0 || waits.Load() != 0 {
+		t.Fatalf("eager sync_file_range before writeback flush: writes=%d waits=%d, want 0, 0", writes.Load(), waits.Load())
+	}
+	s.Close()
+	if waits.Load() != 3 || writes.Load() != 0 {
+		t.Errorf("after drain: writes=%d waits=%d, want 0, 3", writes.Load(), waits.Load())
+	}
+}
+
+func TestMaxFlush1SerializesAndSlices(t *testing.T) {
+	oldSlice := flushSlice
+	flushSlice = 64 << 10
+	t.Cleanup(func() { flushSlice = oldSlice })
+
+	origWrite, origWait := syncRangeWrite, syncRangeWait
+	t.Cleanup(func() {
+		syncRangeWrite = origWrite
+		syncRangeWait = origWait
+	})
+
+	var active, peak, writes, waits, overSlice atomic.Int64
+	track := func(n int64) {
+		if n > flushSlice {
+			overSlice.Add(1)
+		}
+		cur := active.Add(1)
+		for {
+			old := peak.Load()
+			if cur <= old || peak.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+		active.Add(-1)
+	}
+	syncRangeWrite = func(f *os.File, off, n int64) {
+		writes.Add(1)
+		track(n)
+		origWrite(f, off, n)
+	}
+	syncRangeWait = func(f *os.File, off, n int64) error {
+		waits.Add(1)
+		track(n)
+		return origWait(f, off, n)
+	}
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:         []string{t.TempDir()},
+		MinFree:      5,
+		Token:        token,
+		DB:           m,
+		Client:       shard.NewClient(token),
+		MaxFlush:     1,
+		WriteBuf:     128 << 10,
+		MaxWriteMem:  2 << 20,
+		MaxDirty:     512 << 10,
+		MaxWriteRate: 32 << 20, // paced: strictly 1 slice in flight (no WRITE overlap)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	single := blocks(random(100 << 10))
+	multi := blocks(random(300 << 10))
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body := single
+			if i%2 == 0 {
+				body = multi
+			}
+			c := &http.Client{Transport: &http.Transport{}}
+			defer c.CloseIdleConnections()
+			req, _ := http.NewRequest("PUT", shardURL(srv, d.id, newID(t), 0), bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := c.Do(req)
+			if err != nil {
+				t.Errorf("PUT %d: %v", i, err)
+				return
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				t.Errorf("PUT %d: status %d, want 201", i, resp.StatusCode)
+			}
+		}()
+	}
+	wg.Wait()
+	s.Close()
+
+	if peak.Load() != 1 {
+		t.Errorf("peak concurrent sync_file_range = %d, want 1", peak.Load())
+	}
+	if writes.Load() != 0 {
+		t.Errorf("rate-limited syncFileRangeWrite calls = %d, want 0", writes.Load())
+	}
+	if waits.Load() < 10 || overSlice.Load() != 0 {
+		t.Errorf("waits=%d overSlice=%d, want >=10 and 0", waits.Load(), overSlice.Load())
+	}
+}
+
+func TestSlicedFlushUnthrottledRollingWindow(t *testing.T) {
+	oldSlice := flushSlice
+	flushSlice = 64 << 10
+	t.Cleanup(func() { flushSlice = oldSlice })
+
+	origWrite, origWait := syncRangeWrite, syncRangeWait
+	t.Cleanup(func() {
+		syncRangeWrite = origWrite
+		syncRangeWait = origWait
+	})
+
+	var mu sync.Mutex
+	var writeSizes, waitSizes []int64
+	syncRangeWrite = func(f *os.File, off, n int64) {
+		mu.Lock()
+		writeSizes = append(writeSizes, n)
+		mu.Unlock()
+		origWrite(f, off, n)
+	}
+	syncRangeWait = func(f *os.File, off, n int64) error {
+		mu.Lock()
+		waitSizes = append(waitSizes, n)
+		mu.Unlock()
+		return origWait(f, off, n)
+	}
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:        []string{t.TempDir()},
+		MinFree:     5,
+		Token:       token,
+		DB:          m,
+		Client:      shard.NewClient(token),
+		MaxFlush:    1,
+		WriteBuf:    256 << 10,
+		MaxWriteMem: 1 << 20,
+		MaxDirty:    512 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	stream := blocks(random(200 << 10))
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), stream); code != http.StatusCreated {
+		t.Fatalf("PUT: %d %s", code, b)
+	}
+	s.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(writeSizes) < 4 || len(waitSizes) < 4 {
+		t.Fatalf("rolling slices: writes=%v waits=%v, want >= 4 each", writeSizes, waitSizes)
+	}
+	var sum int64
+	for _, n := range writeSizes {
+		if n > flushSlice {
+			t.Errorf("write slice %d > flushSlice %d", n, flushSlice)
+		}
+	}
+	for _, n := range waitSizes {
+		if n > flushSlice {
+			t.Errorf("wait slice %d > flushSlice %d", n, flushSlice)
+		}
+		sum += n
+	}
+	if want := int64(len(shard.Magic) + len(stream)); sum != want {
+		t.Errorf("total waited bytes = %d, want %d", sum, want)
+	}
+}
+
+func TestWritebackBackgroundDrainAndIdleAge(t *testing.T) {
+	// low-watermark drain runs asynchronously without waiting for wbIdle
+	oldIdle := wbIdle
+	wbIdle = 10 * time.Second
+	t.Cleanup(func() { wbIdle = oldIdle })
+
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:          []string{t.TempDir()},
+		MinFree:       5,
+		Token:         token,
+		DB:            m,
+		Client:        shard.NewClient(token),
+		MaxDirtyFiles: 8, // lowFiles = 4
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	small := blocks(random(8 << 10))
+	for range 3 {
+		if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), small); code != http.StatusCreated {
+			t.Fatalf("PUT: %d %s", code, b)
+		}
+	}
+	if got := metric(s.Metrics, "filescale_disk_dirty_files"+diskLabels(d)); got != 3 {
+		t.Fatalf("dirty_files below low watermark = %v, want 3", got)
+	}
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), small); code != http.StatusCreated {
+		t.Fatalf("4th PUT: %d %s", code, b)
+	}
+	waitFor(t, "background low-watermark drain", func() bool {
+		return metric(s.Metrics, "filescale_disk_dirty_files"+diskLabels(d)) == 0
+	})
+	srv.Close()
+	s.Close()
+
+	// steady trickle below lowFiles must not starve the idle timer
+	wbIdle = 60 * time.Millisecond
+	s2, err := New(Config{
+		Dirs:          []string{t.TempDir()},
+		MinFree:       5,
+		Token:         token,
+		DB:            db.NewMem(),
+		Client:        shard.NewClient(token),
+		MaxDirtyFiles: 256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s2.Close)
+	srv2 := newServer(t, s2)
+	t.Cleanup(srv2.Close)
+
+	d2 := s2.list[0]
+	var flushed atomic.Int64
+	origFlush := d2.wb.flushFn
+	d2.wb.flushFn = func(item wbItem) {
+		flushed.Add(1)
+		origFlush(item)
+	}
+	for range 20 {
+		if code, b := do(t, "PUT", shardURL(srv2, d2.id, newID(t), 0), small); code != http.StatusCreated {
+			t.Fatalf("trickle PUT: %d %s", code, b)
+		}
+		if flushed.Load() > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if flushed.Load() == 0 {
+		t.Error("steady trickle starved idle timer; expected background flush")
+	}
+}
+
+func TestPutBackpressureWritebackAndRateBeforeContinue(t *testing.T) {
+	oldWait := busyWait
+	busyWait = 60 * time.Millisecond
+	t.Cleanup(func() { busyWait = oldWait })
+
+	// 1. Saturated writeback rejects before 100 Continue
+	m := db.NewMem()
+	s, err := New(Config{
+		Dirs:          []string{t.TempDir()},
+		MinFree:       5,
+		Token:         token,
+		DB:            m,
+		Client:        shard.NewClient(token),
+		MaxDirtyFiles: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	srv := newServer(t, s)
+	t.Cleanup(srv.Close)
+
+	d := s.list[0]
+	started, release := make(chan struct{}), make(chan struct{})
+	var hooked atomic.Bool
+	origFlush := d.wb.flushFn
+	d.wb.flushFn = func(item wbItem) {
+		if hooked.CompareAndSwap(false, true) {
+			close(started)
+			<-release
+		}
+		origFlush(item)
+	}
+	small := blocks(random(8 << 10))
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), small); code != http.StatusCreated {
+		t.Fatalf("first PUT: %d %s", code, b)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background flush never started")
+	}
+	if code := expectPut(t, shardURL(srv, d.id, newID(t), 0), int64(len(small)), "Authorization", "Bearer "+token); code != http.StatusServiceUnavailable {
+		t.Errorf("PUT while writeback full: %d, want 503", code)
+	}
+	if got := metric(s.Metrics, "filescale_disk_busy_total"+diskLabels(d)); got != 1 {
+		t.Errorf("disk_busy_total = %v, want 1", got)
+	}
+	close(release)
+	waitFor(t, "writeback drained after release", func() bool {
+		return metric(s.Metrics, "filescale_disk_dirty_files"+diskLabels(d)) == 0
+	})
+	if code, b := do(t, "PUT", shardURL(srv, d.id, newID(t), 0), small); code != http.StatusCreated {
+		t.Fatalf("PUT after writeback release: %d %s", code, b)
+	}
+	srv.Close()
+	s.Close()
+
+	// 2. Projected writeLimit backlog > busyWait rejects immediately before 100 Continue
+	busyWait = 100 * time.Millisecond
+	oldSlice := flushSlice
+	flushSlice = 64 << 10
+	t.Cleanup(func() { flushSlice = oldSlice })
+
+	s2, err := New(Config{
+		Dirs:         []string{t.TempDir()},
+		MinFree:      5,
+		Token:        token,
+		DB:           db.NewMem(),
+		Client:       shard.NewClient(token),
+		MaxWriteRate: 256 << 10, // 128 KiB takes ~500ms > 100ms busyWait
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s2.Close)
+	srv2 := newServer(t, s2)
+	t.Cleanup(srv2.Close)
+
+	d2 := s2.list[0]
+	med := blocks(random(128 << 10))
+	if code, b := do(t, "PUT", shardURL(srv2, d2.id, newID(t), 0), med); code != http.StatusCreated {
+		t.Fatalf("rate-limited PUT 1: %d %s", code, b)
+	}
+	start := time.Now()
+	if code := expectPut(t, shardURL(srv2, d2.id, newID(t), 0), int64(len(med)), "Authorization", "Bearer "+token); code != http.StatusServiceUnavailable {
+		t.Errorf("burst PUT under MaxWriteRate: %d, want 503", code)
+	}
+	if took := time.Since(start); took > 70*time.Millisecond {
+		t.Errorf("rate-limit 503 took %v, want immediate reject", took)
+	}
+	if got := metric(s2.Metrics, "filescale_disk_busy_total"+diskLabels(d2)); got != 1 {
+		t.Errorf("rate-limit disk_busy_total = %v, want 1", got)
+	}
+	waitFor(t, "rate backlog cleared", func() bool { return d2.wb.projectedDelay() == 0 })
+	if code, b := do(t, "PUT", shardURL(srv2, d2.id, newID(t), 0), med); code != http.StatusCreated {
+		t.Fatalf("PUT after rate backlog cleared: %d %s", code, b)
+	}
+	srv2.Close()
+	s2.Close()
+
+	// 3. Shared busyWait deadline: bufs + wb waits do not stack past one busyWait
+	busyWait = 150 * time.Millisecond
+	s3, err := New(Config{
+		Dirs:          []string{t.TempDir()},
+		MinFree:       5,
+		Token:         token,
+		DB:            db.NewMem(),
+		Client:        shard.NewClient(token),
+		WriteBuf:      128 << 10,
+		MaxWriteMem:   128 << 10,
+		MaxDirty:      128 << 10,
+		MaxDirtyFiles: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s3.Close)
+	srv3 := newServer(t, s3)
+	t.Cleanup(srv3.Close)
+
+	d3 := s3.list[0]
+	started3, release3 := make(chan struct{}), make(chan struct{})
+	var hooked3 atomic.Bool
+	origFlush3 := d3.wb.flushFn
+	d3.wb.flushFn = func(item wbItem) {
+		if hooked3.CompareAndSwap(false, true) {
+			close(started3)
+			<-release3
+		}
+		origFlush3(item)
+	}
+	var releaseOnce sync.Once
+	releaseFlush3 := func() { releaseOnce.Do(func() { close(release3) }) }
+	t.Cleanup(releaseFlush3)
+	if code, b := do(t, "PUT", shardURL(srv3, d3.id, newID(t), 0), small); code != http.StatusCreated {
+		t.Fatalf("seed PUT: %d %s", code, b)
+	}
+	<-started3
+	if !d3.bufs.acquire(context.Background(), 128<<10, time.Second) {
+		t.Fatal("acquire full write budget failed")
+	}
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		d3.bufs.release(128 << 10)
+	}()
+	start3 := time.Now()
+	if code := expectPut(t, shardURL(srv3, d3.id, newID(t), 0), int64(len(small)), "Authorization", "Bearer "+token); code != http.StatusServiceUnavailable {
+		t.Errorf("shared-deadline PUT: %d, want 503", code)
+	}
+	releaseFlush3()
+	if took := time.Since(start3); took > 260*time.Millisecond {
+		t.Errorf("shared-deadline 503 took %v, want ~150ms (not stacked 300ms)", took)
 	}
 }

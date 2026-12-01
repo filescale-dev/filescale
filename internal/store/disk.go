@@ -77,18 +77,12 @@ func dontNeed(f *os.File) { dontNeedRange(f, 0, 0) }
 
 func dontNeedRange(f *os.File, off, n int64) { fadviseDontNeed(f, off, n) }
 
-func syncFileRangeWrite(f *os.File, off, n int64) {
-	if n <= 0 {
-		return
-	}
+var syncRangeWrite = func(f *os.File, off, n int64) {
 	_ = ignoringEINTR(func() error { return unix.SyncFileRange(int(f.Fd()), off, n, unix.SYNC_FILE_RANGE_WRITE) })
 	runtime.KeepAlive(f)
 }
 
-func syncFileRangeWait(f *os.File, off, n int64) error {
-	if n <= 0 {
-		return nil
-	}
+var syncRangeWait = func(f *os.File, off, n int64) error {
 	err := ignoringEINTR(func() error {
 		return unix.SyncFileRange(int(f.Fd()), off, n,
 			unix.SYNC_FILE_RANGE_WAIT_BEFORE|unix.SYNC_FILE_RANGE_WRITE|unix.SYNC_FILE_RANGE_WAIT_AFTER)
@@ -98,6 +92,20 @@ func syncFileRangeWait(f *os.File, off, n int64) error {
 		return nil
 	}
 	return err
+}
+
+func syncFileRangeWrite(f *os.File, off, n int64) {
+	if n <= 0 {
+		return
+	}
+	syncRangeWrite(f, off, n)
+}
+
+func syncFileRangeWait(f *os.File, off, n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	return syncRangeWait(f, off, n)
 }
 
 func fdatasync(f *os.File) error {

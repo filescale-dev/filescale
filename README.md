@@ -114,7 +114,7 @@ Run `filescale <command> -h` to see all flags.
 | `-cleanupPass` | 24h | duration of one cleanup pass (`0` = off) |
 | `-maxWrites` | 1 | max concurrent disk writers per `-dir` |
 | `-maxReads` | 4 | max concurrent disk read syscalls per `-dir` |
-| `-maxFlush` | 32 | max concurrent writeback flush waits per `-dir` |
+| `-maxFlush` | 32 | max concurrent writeback flushes per `-dir` |
 | `-writeBuf` | 4MiB | per-PUT userspace write buffer size (`>= 64KiB`) |
 | `-readBuf` | 1MiB | per-GET read buffer size (`>= 64KiB`) |
 | `-maxWriteMem` | 64MiB | max PUT write buffer memory per `-dir` (`>= -writeBuf`) |
@@ -376,7 +376,7 @@ Recommended alerts:
 | `filescale_disk_read_buf_bytes` | gauge | `store`, `dir` | GET read buffer bytes currently reserved |
 | `filescale_disk_dirty_bytes` | gauge | `store`, `dir` | Bytes in kernel writeback tracked by the dirty window |
 | `filescale_disk_dirty_files` | gauge | `store`, `dir` | Shard files in kernel writeback tracked by the dirty window |
-| `filescale_disk_busy_total` | counter | `store`, `dir` | Shard PUTs rejected with 503 because the write buffer budget was full |
+| `filescale_disk_busy_total` | counter | `store`, `dir` | Shard PUTs rejected with 503 because disk write admission was busy |
 | `filescale_disk_read_busy_total` | counter | `store`, `dir` | Shard GETs rejected with 503 because the read buffer budget was full |
 | `filescale_scrub_rebuilt_blocks_total` | counter | `store`, `dir` | Corrupt or missing blocks rebuilt from other shards during scrub |
 | `filescale_scrub_missing_shards_total` | counter | `store`, `dir` | Missing shard files rebuilt in full during scrub |

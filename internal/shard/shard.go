@@ -88,6 +88,25 @@ func NewRateLimiter(bytesPerSec int64) *RateLimiter {
 	return &RateLimiter{rate: bytesPerSec}
 }
 
+// Delay returns how long before the next unit can proceed without advancing next.
+func (r *RateLimiter) Delay() time.Duration {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	d := time.Until(r.next)
+	r.mu.Unlock()
+	return max(0, d)
+}
+
+// Duration returns how long n units take at r's rate, 0 when unlimited.
+func (r *RateLimiter) Duration(n int64) time.Duration {
+	if r == nil || n <= 0 {
+		return 0
+	}
+	return time.Duration(float64(n) * float64(time.Second) / float64(r.rate))
+}
+
 // TryWait waits up to maxWait for n units; if the projected wait exceeds
 // maxWait, it returns (false, nil) immediately without advancing next.
 func (r *RateLimiter) TryWait(ctx context.Context, n int64, maxWait time.Duration) (bool, error) {
